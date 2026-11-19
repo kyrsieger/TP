@@ -153,15 +153,21 @@ impl Panel {
             && !matches!(self.thumbnails.get(id), Some(Thumbnail::Failed));
         let hovered = self.hovered_record.as_deref() == Some(id.as_str());
         let note = record_note(record);
-        let query = self.session.search.to_lowercase();
-        let body_match = !query.is_empty()
-            && std::iter::once(record.body.as_str())
-                .chain(record.files.iter().map(|f| f.original.as_str()))
-                .any(|text| text.to_lowercase().contains(&query));
         let editing = self
             .record_edit
             .as_ref()
             .is_some_and(|edit| edit.id == record.id);
+        let has_paths = !record.files.is_empty();
+        let show_path = !editing && has_paths;
+        let show_excerpt = !editing
+            && !has_paths
+            && !self.session.search.is_empty()
+            && record
+                .body
+                .to_lowercase()
+                .contains(&self.session.search.to_lowercase());
+        let show_note = !editing && !note.is_empty();
+        let bottom_padding = px(9.);
         let overlay = gpui::Rgba {
             a: 0.9,
             ..p.surface
@@ -173,6 +179,14 @@ impl Panel {
             .top_0()
             .bottom_0()
             .min_w_0()
+            .flex()
+            .flex_col()
+            .pt(px(if editing || !record.title.is_empty() {
+                42.
+            } else {
+                10.
+            }))
+            .pb(bottom_padding)
             .when(editing, |d| {
                 d.child(
                     div()
@@ -217,15 +231,10 @@ impl Panel {
             })
             .child(
                 div()
-                    .absolute()
-                    .top(px(if editing || !record.title.is_empty() {
-                        42.
-                    } else {
-                        10.
-                    }))
-                    .bottom(px(10.))
-                    .left_0()
-                    .right_0()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .mb(px(if show_path { 3. } else { 1. }))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -253,45 +262,72 @@ impl Panel {
                         )
                     }),
             )
-            .when(!editing && body_match, |d| {
+            .when(show_path || show_excerpt || show_note, |d| {
                 d.child(
                     div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(px(if note.is_empty() { 9. } else { 32. }))
-                        .px(px(5.))
-                        .py(px(3.))
-                        .bg(overlay)
-                        .rounded(px(4.))
-                        .text_color(p.text)
-                        .text_size(px(12. * font_scale))
-                        .child(crate::highlight::excerpt(
-                            tp_core::browse::record_list_text(
-                                record,
-                                &self.session.search,
-                                self.snapshot.settings.remove_trailing_newlines,
-                            ),
-                            self.session.search.clone(),
-                            p,
-                            12. * font_scale,
-                            17. * font_scale,
-                        )),
-                )
-            })
-            .when(!editing && !note.is_empty(), |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .bottom(px(9.))
-                        .px(px(5.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .bg(overlay)
-                        .text_size(px(10. * font_scale))
-                        .text_color(p.muted)
-                        .child(note),
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .flex_shrink_0()
+                        .gap(px(3.))
+                        // Paths reserve space below the preview. Search excerpts and
+                        // notes on media without paths still overlay the preview.
+                        .when(!show_path, |footer| {
+                            footer.absolute().left_0().right_0().bottom(bottom_padding)
+                        })
+                        .when(show_path || show_excerpt, |footer| {
+                            let search = &self.session.search;
+                            let font_size = 12. * font_scale;
+                            let line_height = 17. * font_scale;
+                            let caption = if show_path {
+                                crate::highlight::path(
+                                    &record.files,
+                                    search,
+                                    p,
+                                    font_size,
+                                    line_height,
+                                )
+                                .into_any_element()
+                            } else {
+                                crate::highlight::excerpt(
+                                    tp_core::browse::record_list_text(
+                                        record,
+                                        search,
+                                        self.snapshot.settings.remove_trailing_newlines,
+                                    ),
+                                    search.clone(),
+                                    p,
+                                    font_size,
+                                    line_height,
+                                )
+                                .into_any_element()
+                            };
+                            footer.child(
+                                div()
+                                    .w_full()
+                                    .px(px(5.))
+                                    .py(px(3.))
+                                    .bg(overlay)
+                                    .rounded(px(4.))
+                                    .text_color(p.text)
+                                    .text_size(px(font_size))
+                                    .child(caption),
+                            )
+                        })
+                        .when(show_note, |footer| {
+                            footer.child(
+                                div()
+                                    .max_w_full()
+                                    .truncate()
+                                    .px(px(5.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .bg(overlay)
+                                    .text_size(px(10. * font_scale))
+                                    .text_color(p.muted)
+                                    .child(note),
+                            )
+                        }),
                 )
             })
             .into_any_element()

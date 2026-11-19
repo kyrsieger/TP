@@ -1387,14 +1387,12 @@ impl Panel {
             }
             let selected = self.selection.ids.contains(&id);
             let media = matches!(record.kind.as_str(), "image" | "video");
-            let body = tp_core::browse::record_list_text(
-                &record,
-                &self.session.search,
-                self.snapshot.settings.remove_trailing_newlines,
-            );
-            let content = if matches!(record.kind.as_str(), "image" | "video") {
+            let content = if media {
                 self.media_content(&record, window, cx)
             } else {
+                let has_paths = !record.files.is_empty();
+                let note = thumbnails::record_note(&record);
+                let reserve_path_width = has_paths && !record.title.is_empty() && !note.is_empty();
                 div()
                     .flex_1()
                     .min_w_0()
@@ -1418,6 +1416,7 @@ impl Panel {
                                 .gap(px(6.))
                                 .flex_shrink_0()
                                 .max_w_full()
+                                .when(has_paths, |d| d.max_w(gpui::relative(0.45)))
                                 .min_w_0()
                                 .overflow_hidden()
                                 .when_some(
@@ -1449,7 +1448,8 @@ impl Panel {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .truncate()
+                            .when(reserve_path_width, |d| d.min_w(px(40.)))
+                            .when(!has_paths, |d| d.truncate())
                             .text_color(if !record.title.is_empty() {
                                 p.muted
                             } else if selected {
@@ -1457,29 +1457,46 @@ impl Panel {
                             } else {
                                 p.text
                             })
-                            .child(if self.session.search.is_empty() {
-                                crate::highlight::text(body, "", p).into_any_element()
-                            } else {
-                                crate::highlight::excerpt(
-                                    body,
-                                    self.session.search.clone(),
+                            .child(if has_paths {
+                                crate::highlight::path(
+                                    &record.files,
+                                    &self.session.search,
                                     p,
                                     12.5 * font_scale,
                                     17. * font_scale,
                                 )
                                 .into_any_element()
+                            } else {
+                                let body = tp_core::browse::record_list_text(
+                                    &record,
+                                    &self.session.search,
+                                    self.snapshot.settings.remove_trailing_newlines,
+                                );
+                                if self.session.search.is_empty() {
+                                    crate::highlight::text(body, "", p).into_any_element()
+                                } else {
+                                    crate::highlight::excerpt(
+                                        body,
+                                        self.session.search.clone(),
+                                        p,
+                                        12.5 * font_scale,
+                                        17. * font_scale,
+                                    )
+                                    .into_any_element()
+                                }
                             }),
                     )
-                    .when(!thumbnails::record_note(&record).is_empty(), |d| {
+                    .when(!note.is_empty(), |d| {
                         d.child(
                             div()
                                 .flex_shrink_0()
+                                .when(reserve_path_width, |d| d.flex_shrink().min_w_0())
                                 .max_w(gpui::relative(0.45))
                                 .truncate()
                                 .font_weight(gpui::FontWeight::NORMAL)
                                 .text_size(px(10. * font_scale))
                                 .text_color(p.subtle)
-                                .child(thumbnails::record_note(&record)),
+                                .child(note),
                         )
                     })
                     .into_any_element()

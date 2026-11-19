@@ -1,6 +1,7 @@
 //! Browsing keeps the original record order supplied by storage.
-use crate::records::Record;
+use crate::records::{FileItem, Record};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,37 +91,39 @@ pub fn first_line_text(body: &str) -> String {
 
 /// List summaries never replace originals used by search or clipboard writeback.
 pub fn record_list_text(record: &Record, search: &str, remove_trailing: bool) -> String {
-    let body = text_for_use(&record.body, remove_trailing);
-    let filenames = record
-        .files
-        .iter()
-        .map(|file| file.original.rsplit(['/', '\\']).next().unwrap_or_default())
-        .collect::<Vec<_>>();
-    let usual = match filenames.len() {
-        0 => first_line_text(body),
-        1 => {
-            if filenames[0].is_empty() {
-                crate::i18n::choose("文件", "File").into()
-            } else {
-                filenames[0].into()
-            }
-        }
-        count => crate::format_message!(
-            "{} 个文件 · {}",
-            "{} files · {}",
-            count,
-            filenames.join(crate::i18n::choose("、", ", "))
-        ),
-    };
-    if search.is_empty() {
-        return usual;
+    if !record.files.is_empty() {
+        return file_list_text(&record.files, "").0;
     }
-    let needle = search.to_lowercase();
-    std::iter::once(body)
-        .chain(record.files.iter().map(|file| file.original.as_str()))
-        .find(|source| source.to_lowercase().contains(&needle))
-        .map(str::to_owned)
-        .unwrap_or(usual)
+    let body = text_for_use(&record.body, remove_trailing);
+    if !search.is_empty() && body.to_lowercase().contains(&search.to_lowercase()) {
+        body.to_owned()
+    } else {
+        first_line_text(body)
+    }
+}
+
+/// Return the file list summary and search matches within its original paths.
+pub fn file_list_text(files: &[FileItem], search: &str) -> (String, Vec<Range<usize>>) {
+    let mut text = match files {
+        [file] if file.original.is_empty() => crate::i18n::choose("文件", "File").into(),
+        [] | [_] => String::new(),
+        _ => crate::format_message!("{} 个文件 · ", "{} files · ", files.len()),
+    };
+    let mut matches = Vec::new();
+    let separator = crate::i18n::choose("、", ", ");
+    for (index, file) in files.iter().enumerate() {
+        if index > 0 {
+            text.push_str(separator);
+        }
+        let offset = text.len();
+        text.push_str(&file.original);
+        matches.extend(
+            crate::search_highlight::ranges(&file.original, search)
+                .into_iter()
+                .map(|range| offset + range.start..offset + range.end),
+        );
+    }
+    (text, matches)
 }
 
 #[cfg(test)]
@@ -221,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn list_text_retains_first_line_rules_and_reveals_path_search_matches() {
+    fn list_text_retains_first_line_rules_and_always_shows_full_paths() {
         assert_eq!(first_line_text("  first\r\nsecond"), "  first ...");
         assert_eq!(first_line_text("first\r\n \n"), "first");
         assert_eq!(first_line_text("\nsecond"), "...");
@@ -232,11 +235,8 @@ mod tests {
             is_directory: false,
         });
         item.title = "项目".into();
-        assert_eq!(record_list_text(&item, "", true), "计划.pdf");
-        assert_eq!(
-            record_list_text(&item, "PROJECTS", true),
-            "C:\\Projects\\计划.pdf"
-        );
-        assert_eq!(record_list_text(&item, "项目", true), "计划.pdf");
+        for query in ["", "PROJECTS", "项目"] {
+            assert_eq!(record_list_text(&item, query, true), item.files[0].original);
+        }
     }
 }

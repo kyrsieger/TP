@@ -1,11 +1,15 @@
 //! Width-dependent excerpts around the first search hit, using the host's font measurements.
+use std::ops::Range;
+
 pub struct PreparedExcerpt {
     text: String,
     boundaries: Vec<usize>,
-    hit: Option<(usize, usize)>,
+    hit: Option<Range<usize>>,
 }
 
-fn largest(limit: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+/// Find the largest fitting size by probing short candidates before larger ones.
+/// The predicate must accept every smaller size when it accepts a given size.
+pub fn largest_fitting(limit: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
     let (mut low, mut high) = (0, limit.min(1));
     while high < limit && fits(high) {
         low = high;
@@ -27,13 +31,8 @@ impl PreparedExcerpt {
         let mut boundaries: Vec<_> = text.char_indices().map(|(offset, _)| offset).collect();
         boundaries.push(text.len());
         let hit = crate::search_highlight::ranges(&text, query)
-            .first()
-            .map(|r| {
-                (
-                    boundaries.binary_search(&r.start).unwrap(),
-                    boundaries.binary_search(&r.end).unwrap(),
-                )
-            });
+            .into_iter()
+            .next();
         Self {
             text,
             boundaries,
@@ -42,48 +41,77 @@ impl PreparedExcerpt {
     }
 
     pub fn fit(&self, width: f32, mut measure: impl FnMut(&str) -> f32) -> String {
-        let Some((first, last)) = self.hit else {
+        let Some(hit) = &self.hit else {
             return self.text.clone();
         };
         if width <= 0. {
             return String::new();
         }
-        let count = self.boundaries.len() - 1;
-        let slice = |start, end| &self.text[self.boundaries[start]..self.boundaries[end]];
-        let excerpt = |start, end| {
-            format!(
-                "{}{}{}",
-                if start > 0 { "…" } else { "" },
-                slice(start, end),
-                if end < count { "…" } else { "" }
-            )
-        };
-        // Probe short prefixes exponentially; do not shape megabytes to fit one row.
-        if largest(count, |size| measure(slice(0, size)) <= width) == count {
-            return self.text.clone();
-        }
-        let preceding = largest(first, |size| measure(&excerpt(first - size, last)) <= width);
-        let mut start = if preceding == first {
-            0
-        } else {
-            first
-                - largest(first, |size| {
-                    measure(slice(first - size, first)) <= width / 3.
-                })
-        };
-        if measure(&excerpt(start, last)) > width {
-            start = first - preceding;
-        }
-        let mut end = last
-            + largest(count - last, |size| {
-                measure(&excerpt(start, last + size)) <= width
-            });
-        start -= largest(start, |size| measure(&excerpt(start - size, end)) <= width);
-        end += largest(count - end, |size| {
-            measure(&excerpt(start, end + size)) <= width
+        let range = fit_range_around_hit(&self.boundaries, hit, width, |range, ellipses| {
+            if ellipses {
+                measure(&format_range(&self.text, range))
+            } else {
+                measure(&self.text[range])
+            }
         });
-        excerpt(start, end)
+        format_range(&self.text, range)
     }
+}
+
+pub fn format_range(text: &str, range: Range<usize>) -> String {
+    format!(
+        "{}{}{}",
+        if range.start > 0 { "…" } else { "" },
+        &text[range.clone()],
+        if range.end < text.len() { "…" } else { "" }
+    )
+}
+
+/// Fit around a hit at character or grapheme boundaries, including room for ellipses.
+/// The sorted boundaries include both zero and the byte length of the text. The
+/// returned range always contains the hit, even when the hit itself is too wide.
+/// The measurement callback receives a source byte range and whether to include
+/// ellipses where it leaves out surrounding text.
+pub fn fit_range_around_hit(
+    boundaries: &[usize],
+    hit: &Range<usize>,
+    width: f32,
+    mut measure: impl FnMut(Range<usize>, bool) -> f32,
+) -> Range<usize> {
+    let count = boundaries.len() - 1;
+    let byte_range = |start, end| boundaries[start]..boundaries[end];
+    // Probe short prefixes exponentially so narrow rows avoid shaping long text.
+    if largest_fitting(count, |size| measure(0..boundaries[size], false) <= width) == count {
+        return 0..boundaries[count];
+    }
+
+    let first = boundaries.partition_point(|&offset| offset <= hit.start) - 1;
+    let last = boundaries.partition_point(|&offset| offset < hit.end);
+    let preceding = largest_fitting(first, |size| {
+        measure(byte_range(first - size, last), true) <= width
+    });
+    let mut start = if preceding == first {
+        0
+    } else {
+        first
+            - largest_fitting(first, |size| {
+                measure(byte_range(first - size, first), false) <= width / 3.
+            })
+    };
+    if measure(byte_range(start, last), true) > width {
+        start = first - preceding;
+    }
+    let mut end = last
+        + largest_fitting(count - last, |size| {
+            measure(byte_range(start, last + size), true) <= width
+        });
+    start -= largest_fitting(start, |size| {
+        measure(byte_range(start - size, end), true) <= width
+    });
+    end += largest_fitting(count - end, |size| {
+        measure(byte_range(start, end + size), true) <= width
+    });
+    byte_range(start, end)
 }
 
 #[cfg(test)]
