@@ -1,8 +1,8 @@
 //! Plain text selection uses byte offsets into the original, never a display copy.
 use crate::theme::Palette;
 use gpui::{
-    div, prelude::*, ClipboardItem, Context, FocusHandle, HighlightStyle, MouseButton, StyledText,
-    TextLayout, Window,
+    div, prelude::*, ClipboardItem, Context, FocusHandle, HighlightStyle, MouseButton, TextLayout,
+    Window,
 };
 use std::ops::Range;
 
@@ -13,21 +13,26 @@ pub struct SelectableText {
     palette: Palette,
     focus: FocusHandle,
     layout: Option<TextLayout>,
+    layout_padding: std::rc::Rc<crate::code_background::PaddingMap>,
     anchor: usize,
     end: usize,
     dragging: bool,
     drag_unit: crate::text_selection::Unit,
     drag_origin: Range<usize>,
     filename: Option<Range<usize>>,
+    rich: Vec<tp_core::records::StyledSpan>,
     search_scroll: Option<gpui::ScrollHandle>,
     search_width: std::rc::Rc<std::cell::Cell<f32>>,
     _blur: gpui::Subscription,
 }
 
-fn segments(text: &str, query: &str, selection: Range<usize>) -> Vec<(Range<usize>, bool)> {
-    let hits = tp_core::search_highlight::ranges(text, query);
-    let mut boundaries = vec![0, text.len(), selection.start, selection.end];
-    for hit in &hits {
+fn segments(
+    text_len: usize,
+    hits: &[Range<usize>],
+    selection: Range<usize>,
+) -> Vec<(Range<usize>, bool)> {
+    let mut boundaries = vec![0, text_len, selection.start, selection.end];
+    for hit in hits {
         boundaries.extend([hit.start, hit.end]);
     }
     boundaries.sort_unstable();
@@ -37,8 +42,10 @@ fn segments(text: &str, query: &str, selection: Range<usize>) -> Vec<(Range<usiz
         .filter_map(|pair| {
             let range = pair[0]..pair[1];
             let selected = selection.contains(&range.start);
-            (selected || hits.iter().any(|hit| hit.contains(&range.start)))
-                .then_some((range, selected))
+            let found = hits
+                .get(hits.partition_point(|hit| hit.end <= range.start))
+                .is_some_and(|hit| hit.contains(&range.start));
+            (selected || found).then_some((range, selected))
         })
         .collect()
 }
@@ -65,15 +72,21 @@ impl SelectableText {
             focus,
             _blur: blur,
             layout: None,
+            layout_padding: Default::default(),
             anchor: 0,
             end: 0,
             dragging: false,
             drag_unit: Default::default(),
             drag_origin: 0..0,
             filename: None,
+            rich: Vec::new(),
             search_scroll: None,
             search_width: Default::default(),
         }
+    }
+    pub fn with_styles(mut self, styles: &[tp_core::records::StyledSpan]) -> Self {
+        self.rich = styles.to_vec();
+        self
     }
     pub fn reveal_search_in(mut self, scroll: gpui::ScrollHandle) -> Self {
         self.search_scroll = Some(scroll);
@@ -110,9 +123,11 @@ impl SelectableText {
             return 0;
         };
         let mut index = self.display.source_index(
-            layout
-                .index_for_position(position)
-                .unwrap_or_else(|index| index),
+            self.layout_padding.source_index(
+                layout
+                    .index_for_position(position)
+                    .unwrap_or_else(|index| index),
+            ),
         );
         while !self.text.is_char_boundary(index) {
             index -= 1;
@@ -127,7 +142,8 @@ impl SelectableText {
     #[cfg_attr(all(debug_assertions, feature = "hot-reload"), inline(never))]
     fn render_view(&mut self, _: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
-        let highlights = segments(&self.text, &self.query, self.selection());
+        let hits = tp_core::search_highlight::ranges(&self.text, &self.query);
+        let highlights = segments(self.text.len(), &hits, self.selection());
         let mut boundaries = vec![0, self.text.len()];
         for (range, _) in &highlights {
             boundaries.extend([range.start, range.end]);
@@ -137,12 +153,13 @@ impl SelectableText {
         }
         boundaries.sort_unstable();
         boundaries.dedup();
-        let text = StyledText::new(self.display.text.clone()).with_highlights(
-            boundaries.windows(2).filter_map(|pair| {
+        let marks: Vec<_> = boundaries
+            .windows(2)
+            .filter_map(|pair| {
                 let range = pair[0]..pair[1];
                 let mark = highlights
-                    .iter()
-                    .find(|(mark, _)| mark.contains(&range.start))
+                    .get(highlights.partition_point(|(mark, _)| mark.end <= range.start))
+                    .filter(|(mark, _)| mark.contains(&range.start))
                     .map(|(_, selected)| *selected);
                 let filename = self
                     .filename
@@ -169,7 +186,7 @@ impl SelectableText {
                     .into()
                 });
                 Some((
-                    self.display.display_range(range),
+                    range,
                     HighlightStyle {
                         color: Some(color.into()),
                         background_color,
@@ -177,21 +194,40 @@ impl SelectableText {
                         ..Default::default()
                     },
                 ))
+            })
+            .collect();
+        let highlights = crate::highlight::merge_styles(
+            0..self.text.len(),
+            &self.rich,
+            &marks,
+            crate::highlight::TextSurface::preview(p),
+        );
+        let text = crate::highlight::RichText::wrapped(
+            self.display.text.clone(),
+            highlights.into_iter().filter_map(|(range, style)| {
+                let range = self.display.display_range(range);
+                (!range.is_empty()).then_some((range, style))
             }),
         );
-        self.layout = Some(text.layout().clone());
+        self.layout = Some(text.layout());
+        self.layout_padding = text.padding();
+        let has_code = self.rich.iter().any(|span| span.style.monospace);
         let search_target = self.search_scroll.clone().and_then(|scroll| {
-            tp_core::search_highlight::ranges(&self.text, &self.query)
-                .first()
-                .map(|hit| (scroll, self.display.display_range(hit.clone()).start))
+            hits.first().map(|hit| {
+                let range = self.display.display_range(hit.clone());
+                (scroll, self.layout_padding.display_range(range).start)
+            })
         });
-        let layout = text.layout().clone();
+        let layout = text.layout();
         let search_width = self.search_width.clone();
         div()
             .id("selectable-text")
             .relative()
             .track_focus(&self.focus)
             .cursor_text()
+            .when(has_code, |element| {
+                element.px(crate::code_background::WRAP_MARGIN)
+            })
             .child(text)
             .when_some(search_target, |element, (scroll, index)| {
                 element.child(
@@ -314,7 +350,8 @@ mod tests {
     #[test]
     fn overlapping_unicode_search_and_selection_keep_original_byte_boundaries() {
         let text = "甲乙\r\n😀乙";
-        let result = segments(text, "乙", 3..12);
+        let hits = tp_core::search_highlight::ranges(text, "乙");
+        let result = segments(text.len(), &hits, 3..12);
         assert_eq!(result, vec![(3..6, true), (6..12, true), (12..15, false)]);
         assert_eq!(&text[3..12], "乙\r\n😀");
         for (range, _) in result {

@@ -9,6 +9,7 @@ pub mod fonts;
 pub mod media;
 pub mod native_preview;
 pub mod platform;
+pub mod rich_text;
 pub use tp_core::records as model;
 pub use tp_core::{cleanup, common, digest, filesystem, i18n};
 

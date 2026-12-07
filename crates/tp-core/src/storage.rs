@@ -34,14 +34,18 @@ pub fn read_settings(conn: &Connection) -> Result<Settings> {
 }
 
 pub fn read_snapshot(conn: &Connection, dir: &Path) -> Result<Snapshot> {
-    let mut stmt = conn.prepare("SELECT id,kind,body,files,favorite,pinned_at,group_id,used_at,created_at,expires_at,storage_mode,status,preview,title FROM records ORDER BY pinned_at IS NULL, pinned_at DESC, used_at DESC").map_err(err)?;
+    let mut stmt = conn.prepare("SELECT id,kind,body,files,favorite,pinned_at,group_id,used_at,created_at,expires_at,storage_mode,status,preview,title,clipboard_html IS NOT NULL OR clipboard_rtf IS NOT NULL FROM records ORDER BY pinned_at IS NULL, pinned_at DESC, used_at DESC").map_err(err)?;
     let mut records = stmt
         .query_map([], |r| {
             let files: String = r.get(3)?;
+            let body: String = r.get(2)?;
+            let kind: String = r.get(1)?;
+            let has_styles = r.get::<_, bool>(14)? || (kind == "text" && body.contains(['`', '~']));
             Ok(Record {
                 id: r.get(0)?,
-                kind: r.get(1)?,
-                body: r.get(2)?,
+                kind,
+                body,
+                rich_styles: has_styles.then(Default::default),
                 title: r.get(13)?,
                 files: serde_json::from_str(&files).unwrap_or_default(),
                 favorite: r.get::<_, i64>(4)? != 0,
@@ -123,7 +127,8 @@ pub fn open_database(dir: &Path) -> Result<Connection> {
             body TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]',
             favorite INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL,
             used_at INTEGER NOT NULL, created_at INTEGER, expires_at INTEGER, storage_mode TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'ready', preview INTEGER NOT NULL DEFAULT 0
+            status TEXT NOT NULL DEFAULT 'ready', preview INTEGER NOT NULL DEFAULT 0,
+            clipboard_html BLOB, clipboard_rtf BLOB
         );
         CREATE INDEX IF NOT EXISTS records_used ON records(used_at DESC);
         PRAGMA foreign_keys=ON;").map_err(err)?;
@@ -172,6 +177,19 @@ pub fn open_database(dir: &Path) -> Result<Connection> {
     if !has_created_at {
         conn.execute("ALTER TABLE records ADD COLUMN created_at INTEGER", [])
             .map_err(err)?;
+    }
+    for column in ["clipboard_html", "clipboard_rtf"] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('records') WHERE name=?1)",
+                [column],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if !exists {
+            conn.execute(&format!("ALTER TABLE records ADD COLUMN {column} BLOB"), [])
+                .map_err(err)?;
+        }
     }
     conn.execute(
         "INSERT OR IGNORE INTO settings(key,value) VALUES('main',?1)",

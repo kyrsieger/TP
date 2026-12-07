@@ -138,6 +138,8 @@ fn roundtrip_preserves_originals_organization_and_assets_without_settings_or_sen
     let target = test_store();
     let timestamp = now();
     let body = "  原文 <script>alert('x')</script>\r\n \t";
+    let html = "<b style=\"color:red\">  原文 &lt;script&gt;alert('x')&lt;/script&gt;</b>";
+    let rtf = b"{\\rtf1\\b test}\0";
     record(&source, "text", "text", body, timestamp);
     record(&source, "picture", "image", "", timestamp);
     record(&source, "secret", "text", "DO-NOT-EXPORT", timestamp);
@@ -163,8 +165,13 @@ fn roundtrip_preserves_originals_organization_and_assets_without_settings_or_sen
         .unwrap();
         conn.execute("UPDATE records SET title='自定义标题',favorite=1,group_id=7,pinned_at=123 WHERE id='text'", []).unwrap();
         conn.execute(
-            "UPDATE records SET expires_at=?1 WHERE id='secret'",
-            [timestamp + 10000],
+            "UPDATE records SET clipboard_html=?1,clipboard_rtf=?2 WHERE id='text'",
+            params![html.as_bytes(), rtf.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE records SET expires_at=?1,clipboard_rtf=?2 WHERE id='secret'",
+            params![timestamp + 10000, b"DO-NOT-EXPORT-RICH".as_slice()],
         )
         .unwrap();
         let mut config = settings(&conn).unwrap();
@@ -186,6 +193,13 @@ fn roundtrip_preserves_originals_organization_and_assets_without_settings_or_sen
     assert!(!json.contains("DO-NOT-EXPORT"));
     assert!(!json.contains("maxOrdinary"));
     assert!(!json.contains("settings"));
+    assert_eq!(
+        serde_json::from_str::<Manifest>(&json).unwrap().version,
+        VERSION
+    );
+    assert!(zip.by_name("clipboard/text.html.bin").is_ok());
+    assert!(zip.by_name("clipboard/text.rtf.bin").is_ok());
+    assert!(zip.by_name("clipboard/secret.rtf.bin").is_err());
     assert!(zip.by_name("assets/secret/secret.txt").is_err());
     match restore(&target, &backup, true, timestamp) {
         RestoreResult::Completed { records, .. } => {
@@ -199,6 +213,17 @@ fn roundtrip_preserves_originals_organization_and_assets_without_settings_or_sen
     assert_eq!(current.settings.retention_days, 7);
     let text = current.records.iter().find(|r| r.id == "text").unwrap();
     assert_eq!(text.body, body);
+    let saved_formats: (Vec<u8>, Vec<u8>) = target
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT clipboard_html,clipboard_rtf FROM records WHERE id='text'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(saved_formats, (html.as_bytes().to_vec(), rtf.to_vec()));
     assert_eq!(text.title, "自定义标题");
     assert!(text.favorite);
     assert_eq!(text.group_id, Some(7));
@@ -209,6 +234,51 @@ fn roundtrip_preserves_originals_organization_and_assets_without_settings_or_sen
         b"original-image-bytes"
     );
     assert!(!target.dir.join("restore-journal.json").exists());
+}
+
+#[test]
+fn rich_payloads_do_not_use_the_manifest_size_budget() {
+    let source = test_store();
+    let target = test_store();
+    let timestamp = now();
+    let size = 50 * 1024 * 1024;
+    record(
+        &source,
+        "large",
+        "text",
+        "short text with embedded data",
+        timestamp,
+    );
+    source
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE records SET clipboard_rtf=zeroblob(?1) WHERE id='large'",
+            [size],
+        )
+        .unwrap();
+    let backup = pack(&source);
+    assert!(matches!(
+        restore(&target, &backup, true, timestamp),
+        RestoreResult::Completed { records: 1, .. }
+    ));
+    let restored_size: i64 = target
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT length(clipboard_rtf) FROM records WHERE id='large'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(restored_size, size);
+    for store in [source, target] {
+        let dir = store.dir.clone();
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]

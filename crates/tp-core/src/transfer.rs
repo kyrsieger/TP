@@ -5,7 +5,7 @@ use super::{
     storage::read_settings as settings,
     store::Store,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{blob::ZeroBlob, params, Connection, MAIN_DB};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,7 +18,10 @@ use std::{
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const LEGACY_VERSION: u32 = 1;
+const CLIPBOARD_FORMATS: [&str; 2] = ["html", "rtf"];
+const CLIPBOARD_COLUMNS: [&str; 2] = ["clipboard_html", "clipboard_rtf"];
 const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -175,6 +178,14 @@ fn safe_asset_path(value: &str, ids: &HashSet<String>) -> bool {
         && parts.iter().all(|part| safe_component(part))
 }
 
+fn is_text_record(record: &SavedRecord) -> bool {
+    matches!(record.kind.as_str(), "text" | "link" | "color")
+}
+
+fn clipboard_path(id: &str, format: &str) -> String {
+    format!("clipboard/{id}.{format}.bin")
+}
+
 fn portable_path(path: &Path) -> Result<String> {
     path.components()
         .map(|part| match part {
@@ -311,7 +322,7 @@ fn collect_manifest(conn: &Connection, dir: &Path) -> Result<(Manifest, usize)> 
     }
     Ok((
         Manifest {
-            version: VERSION,
+            version: LEGACY_VERSION,
             exported_at: now(),
             records,
             groups,
@@ -326,6 +337,32 @@ fn zip_options() -> SimpleFileOptions {
     SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .large_file(true)
+}
+
+fn write_asset(
+    writer: &mut ZipWriter<File>,
+    path: String,
+    source: &mut impl Read,
+) -> Result<Asset> {
+    writer.start_file(&path, zip_options()).map_err(err)?;
+    let mut hash = Sha256::new();
+    let mut size = 0;
+    let mut buffer = [0; 65536];
+    loop {
+        let count = source.read(&mut buffer).map_err(err)?;
+        if count == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..count]).map_err(err)?;
+        hash.update(&buffer[..count]);
+        size += count as u64;
+    }
+    Ok(Asset {
+        path,
+        directory: false,
+        size,
+        sha256: format!("{:x}", hash.finalize()),
+    })
 }
 
 fn add_asset(
@@ -370,26 +407,10 @@ fn add_asset(
             add_asset(writer, root, &child.path(), manifest)?;
         }
     } else if metadata.is_file() {
-        writer.start_file(&relative, zip_options()).map_err(err)?;
         let mut source = File::open(path).map_err(err)?;
-        let mut hash = Sha256::new();
-        let mut size = 0;
-        let mut buffer = [0; 65536];
-        loop {
-            let count = source.read(&mut buffer).map_err(err)?;
-            if count == 0 {
-                break;
-            }
-            writer.write_all(&buffer[..count]).map_err(err)?;
-            hash.update(&buffer[..count]);
-            size += count as u64;
-        }
-        manifest.assets.push(Asset {
-            path: relative,
-            directory: false,
-            size,
-            sha256: format!("{:x}", hash.finalize()),
-        });
+        manifest
+            .assets
+            .push(write_asset(writer, relative, &mut source)?);
     } else {
         manifest.warnings.push(crate::i18n::format_message!(
             "{relative}：附件类型不支持",
@@ -547,6 +568,38 @@ fn write_archive(conn: &Connection, dir: &Path, destination: &Path) -> Result<Tr
             .open(&temp)
             .map_err(err)?;
         let mut writer = ZipWriter::new(file);
+        let mut read_formats = conn
+            .prepare("SELECT rowid,clipboard_html IS NOT NULL,clipboard_rtf IS NOT NULL FROM records WHERE id=?1")
+            .map_err(err)?;
+        for record in manifest
+            .records
+            .iter()
+            .filter(|record| is_text_record(record))
+        {
+            let (rowid, present): (i64, [bool; 2]) = read_formats
+                .query_row([&record.id], |row| {
+                    Ok((row.get(0)?, [row.get(1)?, row.get(2)?]))
+                })
+                .map_err(err)?;
+            for ((format, column), present) in CLIPBOARD_FORMATS
+                .into_iter()
+                .zip(CLIPBOARD_COLUMNS)
+                .zip(present)
+            {
+                if !present {
+                    continue;
+                }
+                let mut blob = conn
+                    .blob_open(MAIN_DB, "records", column, rowid, true)
+                    .map_err(err)?;
+                manifest.assets.push(write_asset(
+                    &mut writer,
+                    clipboard_path(&record.id, format),
+                    &mut blob,
+                )?);
+                manifest.version = VERSION;
+            }
+        }
         let ids: Vec<_> = manifest.records.iter().map(|r| r.id.clone()).collect();
         for id in ids {
             let path = dir.join("assets").join(id);
@@ -585,7 +638,7 @@ fn write_archive(conn: &Connection, dir: &Path, destination: &Path) -> Result<Tr
 }
 
 fn validate_manifest(manifest: &Manifest) -> Result<()> {
-    if manifest.version != VERSION {
+    if !matches!(manifest.version, LEGACY_VERSION | VERSION) {
         return Err(crate::i18n::tr("不支持此 TP 导出包的版本").into());
     }
     let mut ids = HashSet::new();
@@ -628,8 +681,18 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
         }
     }
     let mut paths = HashSet::new();
+    let clipboard_paths: HashSet<_> = manifest
+        .records
+        .iter()
+        .filter(|record| is_text_record(record))
+        .flat_map(|record| CLIPBOARD_FORMATS.map(|format| clipboard_path(&record.id, format)))
+        .collect();
     for asset in &manifest.assets {
-        if !safe_asset_path(&asset.path, &ids)
+        let clipboard_file = manifest.version == VERSION
+            && !asset.directory
+            && i32::try_from(asset.size).is_ok()
+            && clipboard_paths.contains(&asset.path);
+        if (!clipboard_file && !safe_asset_path(&asset.path, &ids))
             || !paths.insert(asset.path.to_lowercase())
             || (!asset.directory
                 && (asset.sha256.len() != 64
@@ -947,6 +1010,12 @@ fn replace_data<T>(
             .map_err(err)?;
         }
         let mut restored = 0;
+        let archive_paths: HashMap<_, _> = prepared
+            .manifest
+            .assets
+            .iter()
+            .map(|asset| (asset.path.as_str(), asset))
+            .collect();
         for record in &prepared.manifest.records {
             let expired = !record.favorite && record.group_id.is_none() && record.used_at < cutoff;
             if expired && !keep_expired {
@@ -958,9 +1027,28 @@ fn replace_data<T>(
                     file.stored = Some(store.dir.join(relative).to_string_lossy().into_owned());
                 }
             }
-            tx.execute("INSERT INTO records(id,digest,kind,body,title,files,favorite,pinned_at,group_id,used_at,created_at,expires_at,storage_mode,status,preview) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,?12,?13,?14)",
+            let format_asset = |format| -> Option<&Asset> {
+                let path = clipboard_path(&record.id, format);
+                archive_paths.get(path.as_str()).copied()
+            };
+            let formats = CLIPBOARD_FORMATS.map(format_asset);
+            let [html, rtf] = formats.map(|asset| asset.map(|asset| ZeroBlob(asset.size as i32)));
+            tx.execute("INSERT INTO records(id,digest,kind,body,title,files,favorite,pinned_at,group_id,used_at,created_at,expires_at,storage_mode,status,preview,clipboard_html,clipboard_rtf) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,?12,?13,?14,?15,?16)",
                 params![record.id, record.digest, record.kind, record.body, record.title, serde_json::to_string(&files).map_err(err)?, record.favorite, record.pinned_at, record.group_id,
-                    if expired { timestamp } else { record.used_at }, record.created_at, record.storage_mode, record.status, record.preview]).map_err(err)?;
+                    if expired { timestamp } else { record.used_at }, record.created_at, record.storage_mode, record.status, record.preview, html, rtf]).map_err(err)?;
+            let rowid = tx.last_insert_rowid();
+            for (column, asset) in CLIPBOARD_COLUMNS.into_iter().zip(formats) {
+                if let Some(asset) = asset {
+                    let mut file = File::open(stage.join(&asset.path)).map_err(err)?;
+                    let mut blob = tx
+                        .blob_open(MAIN_DB, "records", column, rowid, false)
+                        .map_err(err)?;
+                    if std::io::copy(&mut file, &mut blob).map_err(err)? != asset.size {
+                        return Err(crate::i18n::tr("导出包附件大小或类型不匹配").into());
+                    }
+                    blob.close().map_err(err)?;
+                }
+            }
             restored += 1;
         }
         let mut config = settings(&tx)?;

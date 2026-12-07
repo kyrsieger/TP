@@ -238,6 +238,7 @@ fn english(source: &str) -> &str {
         "无法读取剪贴板格式" => "Could not read clipboard formats",
         "无法保留剪贴板格式" => "Could not preserve clipboard formats",
         "写回剪贴板格式失败" => "Could not write clipboard formats",
+        "Windows 剪贴板纯文本不支持空字符" => "Windows clipboard text does not support NUL characters",
         _ => source,
     }
 }

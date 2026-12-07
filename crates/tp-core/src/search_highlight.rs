@@ -7,23 +7,31 @@ pub fn ranges(text: &str, query: &str) -> Vec<Range<usize>> {
     }
     let lower = text.to_lowercase();
     let needle = query.to_lowercase();
-    // Lowercasing can expand a character (İ → i + combining dot). Map each
-    // lowercase byte back to the complete original character, never a partial glyph.
-    let mut starts = Vec::with_capacity(lower.len());
-    let mut ends = Vec::with_capacity(lower.len());
-    for (offset, ch) in text.char_indices() {
-        let len: usize = ch.to_lowercase().map(char::len_utf8).sum();
-        starts.extend(std::iter::repeat_n(offset, len));
-        ends.extend(std::iter::repeat_n(offset + ch.len_utf8(), len));
-    }
+    // Matches arrive in order. Walk original characters only as far as the
+    // current match, including the whole character when lowercasing expanded it.
+    let mut chars = text.char_indices();
+    let (mut source_start, mut source_end, mut lower_end) = (0, 0, 0);
+    let mut advance = |source_start: &mut usize, source_end: &mut usize, lower_end: &mut usize| {
+        let (offset, ch) = chars
+            .next()
+            .expect("lowercase offset must belong to the original text");
+        *source_start = offset;
+        *source_end = offset + ch.len_utf8();
+        *lower_end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+    };
     let mut result = Vec::new();
     let mut consumed = 0;
     for (index, _) in lower.match_indices(&needle) {
-        let start = starts[index].max(consumed);
-        let end = ends[index + needle.len() - 1];
-        if end > consumed {
-            result.push(start..end);
-            consumed = end;
+        while lower_end <= index {
+            advance(&mut source_start, &mut source_end, &mut lower_end);
+        }
+        let start = source_start.max(consumed);
+        while lower_end < index + needle.len() {
+            advance(&mut source_start, &mut source_end, &mut lower_end);
+        }
+        if source_end > consumed {
+            result.push(start..source_end);
+            consumed = source_end;
         }
     }
     result
@@ -53,5 +61,6 @@ mod tests {
         assert_eq!(matches("😀中文😀", "😀"), ["😀", "😀"]);
         assert_eq!(matches("ΟΣ", "ος"), ["ΟΣ"]);
         assert_eq!(matches("中文中文", "中文"), ["中文", "中文"]);
+        assert_eq!(matches("İAİB", "aİ"), ["Aİ"]);
     }
 }

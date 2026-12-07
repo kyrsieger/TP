@@ -168,7 +168,8 @@ impl HoverCard {
                 Palette::for_id(&settings.theme),
                 window,
                 cx,
-            );
+            )
+            .with_styles(tp_desktop::rich_text::styles(&store, &record));
             if record.kind == "text" {
                 text.reveal_search_in(body_scroll.clone())
             } else {

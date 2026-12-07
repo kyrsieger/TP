@@ -1,34 +1,592 @@
+use crate::code_background::{self, CodeBackground, Padding, PaddingMap};
 use crate::theme::Palette;
 use gpui::{
     canvas, div, prelude::*, px, size, AvailableSpace, HighlightStyle, SharedString, StyledText,
     TextRun, TextStyle, Window,
 };
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
+use tp_core::records::{InlineStyle, StyledSpan};
 use tp_core::search_excerpt::{fit_range_around_hit, format_range, largest_fitting};
 use unicode_segmentation::UnicodeSegmentation;
 
-pub fn excerpt(
-    body: String,
-    query: String,
+pub fn record_line(
+    body: &str,
+    rich: &[StyledSpan],
+    query: &str,
+    remove_trailing: bool,
     palette: Palette,
+    selected: bool,
     font_size: f32,
     line_height: f32,
-) -> impl gpui::IntoElement {
-    let single_line = body.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ");
-    let prepared = tp_core::search_excerpt::PreparedExcerpt::new(single_line, &query);
+) -> gpui::AnyElement {
+    let body = tp_core::browse::text_for_use(body, remove_trailing);
+    let matches = tp_core::search_highlight::ranges(body, query);
+    let surface = TextSurface::row(palette, selected);
+    if matches.is_empty() {
+        let (summary, source) = record_summary(body, rich);
+        let source_len = source.len();
+        let spans = merge_styles(source, rich, &[], surface);
+        if spans.is_empty() {
+            return div().truncate().child(summary).into_any_element();
+        }
+        return fitted_text(font_size, line_height, move |width, window| {
+            let base = window.text_style();
+            let boundaries = line_boundaries(&summary[..source_len]);
+            let last = boundaries.len() - 1;
+            let width_of = |end, ellipsis| {
+                let mut content = summary[..end].to_owned();
+                if ellipsis {
+                    content.push('…');
+                }
+                let styles = cropped_styles(&spans, end);
+                measure_line(content, styles, &base, font_size, window)
+            };
+            let fits = largest_fitting(last, |n| width_of(boundaries[n], false) <= width);
+            if fits == last
+                && measure_line(summary.clone(), spans.clone(), &base, font_size, window) <= width
+            {
+                return RichText::new(summary, spans).into_any_element();
+            }
+            if width_of(0, true) > width {
+                return StyledText::new("").into_any_element();
+            }
+            let end = boundaries[largest_fitting(fits, |n| width_of(boundaries[n], true) <= width)];
+            RichText::new(format!("{}…", &summary[..end]), cropped_styles(&spans, end))
+                .into_any_element()
+        })
+        .into_any_element();
+    }
+
+    let (single_line, rich, matches) = single_line_excerpt(body, rich, matches);
+    let marks: Vec<_> = matches
+        .into_iter()
+        .map(|range| (range, highlight_style(palette)))
+        .collect();
+    if marks.is_empty() {
+        return div().truncate().child(single_line).into_any_element();
+    }
     fitted_text(font_size, line_height, move |width, window| {
+        if width <= 0. {
+            return StyledText::new("").into_any_element();
+        }
         let style = window.text_style();
-        let fitted = prepared.fit(width, |candidate| {
-            let run = style.to_run(candidate.len());
-            f32::from(
-                window
-                    .text_system()
-                    .shape_line(SharedString::new(candidate), px(font_size), &[run], None)
-                    .width,
+        let candidate = |range: Range<usize>, ellipses| {
+            let offset = if ellipses && range.start > 0 {
+                '…'.len_utf8()
+            } else {
+                0
+            };
+            let content = if ellipses {
+                format_range(&single_line, range.clone())
+            } else {
+                single_line[range.clone()].to_owned()
+            };
+            let highlights = merge_styles(range, &rich, &marks, surface);
+            (
+                content,
+                highlights
+                    .into_iter()
+                    .map(move |(range, style)| (range.start + offset..range.end + offset, style)),
             )
+        };
+        let boundaries = line_boundaries(&single_line);
+        let fitted = fit_range_around_hit(&boundaries, &marks[0].0, width, |range, ellipses| {
+            let (content, styles) = candidate(range, ellipses);
+            measure_line(content, styles, &style, font_size, window)
         });
-        text(fitted, &query, palette)
+        let (content, highlights) = candidate(fitted, true);
+        RichText::new(content, highlights).into_any_element()
     })
+    .into_any_element()
+}
+
+fn record_summary(body: &str, rich: &[StyledSpan]) -> (String, Range<usize>) {
+    let start = fenced_summary_start(body, rich).unwrap_or(0);
+    let source = &body[start..];
+    let line_len = source.split(['\r', '\n']).next().unwrap_or_default().len();
+    (
+        tp_core::browse::first_line_text(source),
+        start..start + line_len,
+    )
+}
+
+fn fenced_summary_start(body: &str, rich: &[StyledSpan]) -> Option<usize> {
+    if rich.is_empty() {
+        return None;
+    }
+    let mut offset = 0;
+    let mut lines = body
+        .split_inclusive(['\r', '\n'])
+        .map(|line| {
+            let start = offset;
+            offset += line.len();
+            (start, line.trim_end_matches(['\r', '\n']))
+        })
+        .filter(|(_, line)| !line.trim().is_empty());
+    let (_, opening) = lines.next()?;
+    let (marker, count, info) = fence(opening)?;
+    if marker == b'`' && info.contains('`') {
+        return None;
+    }
+    let (start, code) = lines.next()?;
+    if fence(code).is_some_and(|(end_marker, end_count, tail)| {
+        end_marker == marker && end_count >= count && tail.trim_matches([' ', '\t']).is_empty()
+    }) {
+        return None;
+    }
+    let first_code = start + code.len() - code.trim_start().len();
+    rich.get(rich.partition_point(|span| span.range.end <= first_code))
+        .filter(|span| span.style.monospace && span.range.contains(&first_code))
+        .map(|_| start)
+}
+
+fn fence(line: &str) -> Option<(u8, usize, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let marker = *trimmed.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&byte| byte == marker).count();
+    (count >= 3).then(|| (marker, count, &trimmed[count..]))
+}
+
+fn single_line_excerpt(
+    body: &str,
+    rich: &[StyledSpan],
+    mut matches: Vec<Range<usize>>,
+) -> (String, Vec<StyledSpan>, Vec<Range<usize>>) {
+    // Only CRLF changes byte length. All other replacements are a single ASCII byte.
+    let mut text = String::with_capacity(body.len());
+    let mut removed = Vec::new();
+    let mut start = 0;
+    for (index, control) in body.match_indices(['\r', '\n', '\t']) {
+        if index < start {
+            continue;
+        }
+        text.push_str(&body[start..index]);
+        text.push(' ');
+        start = index + 1;
+        if control == "\r" && body.as_bytes().get(start) == Some(&b'\n') {
+            removed.push(index);
+            start += 1;
+        }
+    }
+    text.push_str(&body[start..]);
+    let offset = |index: usize| index - removed.partition_point(|&removed| removed < index);
+    let range = |range: Range<usize>| {
+        offset(range.start.min(body.len()))..offset(range.end.min(body.len()))
+    };
+    let rich = rich
+        .iter()
+        .map(|span| StyledSpan {
+            range: range(span.range.clone()),
+            style: span.style,
+        })
+        .filter(|span| !span.range.is_empty())
+        .collect();
+    for hit in &mut matches {
+        *hit = range(hit.clone());
+    }
+    matches.retain(|hit| !hit.is_empty());
+    (text, rich, matches)
+}
+
+fn line_boundaries(text: &str) -> Vec<usize> {
+    text.grapheme_indices(true)
+        .map(|(index, _)| index)
+        .chain([text.len()])
+        .collect()
+}
+
+fn cropped_styles(spans: &StyledRanges, end: usize) -> StyledRanges {
+    spans
+        .iter()
+        .take_while(|(range, _)| range.start < end)
+        .map(|(range, style)| (range.start..range.end.min(end), *style))
+        .collect()
+}
+
+fn measure_line(
+    content: String,
+    spans: impl IntoIterator<Item = (Range<usize>, SpanStyle)>,
+    style: &TextStyle,
+    font_size: f32,
+    window: &Window,
+) -> f32 {
+    let (content, _, _, spans) = padded_text(content, spans, Padding::Inline);
+    let runs = styled_runs(content.len(), style, spans);
+    window
+        .text_system()
+        .shape_text(content.into(), px(font_size), &runs, None, None)
+        .ok()
+        .and_then(|lines| lines.first().map(|line| f32::from(line.width())))
+        .unwrap_or(f32::INFINITY)
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct SpanStyle {
+    highlight: HighlightStyle,
+    monospace: bool,
+    code_background: Option<gpui::Hsla>,
+}
+
+type StyledRanges = Vec<(Range<usize>, SpanStyle)>;
+
+fn padded_text(
+    text: String,
+    spans: impl IntoIterator<Item = (Range<usize>, SpanStyle)>,
+    mode: Padding,
+) -> (String, PaddingMap, Vec<CodeBackground>, StyledRanges) {
+    let spans = spans.into_iter().collect::<Vec<_>>();
+    let (text, padding, backgrounds) = code_background::pad(
+        text,
+        spans
+            .iter()
+            .filter_map(|(range, style)| Some((range.clone(), style.code_background?))),
+        mode,
+    );
+    let spans = spans
+        .into_iter()
+        .flat_map(|(range, style)| {
+            padding
+                .content_ranges(range)
+                .into_iter()
+                .map(move |range| (range, style))
+        })
+        .collect();
+    (text, padding, backgrounds, spans)
+}
+
+/// Resolves font runs during layout, when the parent text style is available.
+pub struct RichText {
+    text: Option<StyledText>,
+    len: usize,
+    spans: Vec<(Range<usize>, SpanStyle)>,
+    padding: Rc<PaddingMap>,
+    backgrounds: Vec<CodeBackground>,
+    paint_text: Option<SharedString>,
+    paint_runs: Vec<TextRun>,
+    mode: Padding,
+}
+
+impl RichText {
+    pub fn new(text: String, spans: impl IntoIterator<Item = (Range<usize>, SpanStyle)>) -> Self {
+        Self::with_padding(text, spans, Padding::Inline)
+    }
+
+    pub fn wrapped(
+        text: String,
+        spans: impl IntoIterator<Item = (Range<usize>, SpanStyle)>,
+    ) -> Self {
+        Self::with_padding(text, spans, Padding::Wrapped)
+    }
+
+    fn with_padding(
+        text: String,
+        spans: impl IntoIterator<Item = (Range<usize>, SpanStyle)>,
+        mode: Padding,
+    ) -> Self {
+        let (text, padding, backgrounds, spans) = padded_text(text, spans, mode);
+        let text = SharedString::from(text);
+        Self {
+            len: text.len(),
+            paint_text: (!backgrounds.is_empty() || (!spans.is_empty() && !text.is_ascii()))
+                .then(|| text.clone()),
+            paint_runs: Vec::new(),
+            text: Some(StyledText::new(text)),
+            spans,
+            padding: Rc::new(padding),
+            backgrounds,
+            mode,
+        }
+    }
+
+    pub fn padding(&self) -> Rc<PaddingMap> {
+        self.padding.clone()
+    }
+
+    pub fn layout(&self) -> gpui::TextLayout {
+        self.text.as_ref().unwrap().layout().clone()
+    }
+}
+
+impl gpui::IntoElement for RichText {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for RichText {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        let mut text = self.text.take().unwrap();
+        let spans = std::mem::take(&mut self.spans);
+        if !spans.is_empty() {
+            let runs = styled_runs(self.len, &window.text_style(), spans);
+            if self.backgrounds.is_empty() && runs.len() <= 1 {
+                self.paint_text = None;
+            }
+            if self.paint_text.is_some() {
+                self.paint_runs = runs.clone();
+            }
+            text = text.with_runs(runs);
+        }
+        let layout = text.request_layout(id, inspector, window, cx);
+        self.text = Some(text);
+        layout
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        state: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        self.text
+            .as_mut()
+            .unwrap()
+            .prepaint(id, inspector, bounds, state, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        layout: &mut (),
+        prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        if let Some(text) = &self.paint_text {
+            if crate::rich_text_paint::paint(
+                &self.backgrounds,
+                text.clone(),
+                &self.paint_runs,
+                &self.layout(),
+                self.mode,
+                window,
+                cx,
+            ) {
+                return;
+            }
+        }
+        self.text
+            .as_mut()
+            .unwrap()
+            .paint(id, inspector, bounds, layout, prepaint, window, cx)
+    }
+}
+
+pub fn styled_runs(
+    len: usize,
+    base: &TextStyle,
+    spans: impl IntoIterator<Item = (Range<usize>, SpanStyle)>,
+) -> Vec<TextRun> {
+    let mut runs = Vec::new();
+    let mut offset = 0;
+    for (range, span) in spans {
+        if range.start > offset {
+            runs.push(base.to_run(range.start - offset));
+        }
+        let mut style = base.clone().highlight(span.highlight);
+        if span.monospace {
+            style.font_family = if cfg!(target_os = "macos") {
+                "Menlo"
+            } else {
+                "Consolas"
+            }
+            .into();
+        }
+        runs.push(style.to_run(range.len()));
+        offset = range.end;
+    }
+    if offset < len {
+        runs.push(base.to_run(len - offset));
+    }
+    runs
+}
+
+#[derive(Clone, Copy)]
+pub struct TextSurface {
+    background: gpui::Rgba,
+    hover: Option<gpui::Rgba>,
+    foreground: gpui::Rgba,
+}
+
+impl TextSurface {
+    fn row(palette: Palette, selected: bool) -> Self {
+        if selected {
+            Self {
+                background: palette.soft,
+                hover: None,
+                foreground: palette.selected,
+            }
+        } else {
+            Self {
+                background: palette.bg,
+                hover: Some(palette.hover),
+                foreground: palette.text,
+            }
+        }
+    }
+
+    pub fn preview(palette: Palette) -> Self {
+        Self {
+            background: palette.control,
+            hover: None,
+            foreground: palette.text,
+        }
+    }
+}
+
+pub fn merge_styles(
+    source: Range<usize>,
+    rich: &[StyledSpan],
+    marks: &[(Range<usize>, HighlightStyle)],
+    surface: TextSurface,
+) -> Vec<(Range<usize>, SpanStyle)> {
+    let rich = &rich[rich.partition_point(|r| r.range.end <= source.start)..];
+    let marks = &marks[marks.partition_point(|(r, _)| r.end <= source.start)..];
+    let mut boundaries = vec![source.start, source.end];
+    let in_source = |range: &&Range<usize>| range.start < source.end;
+    for range in rich
+        .iter()
+        .map(|span| &span.range)
+        .take_while(in_source)
+        .chain(marks.iter().map(|(range, _)| range).take_while(in_source))
+    {
+        boundaries.extend([range.start.max(source.start), range.end.min(source.end)]);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+        .windows(2)
+        .filter_map(|pair| {
+            let start = pair[0];
+            let inline = rich
+                .get(rich.partition_point(|r| r.range.end <= start))
+                .filter(|r| r.range.contains(&start))
+                .map_or_else(InlineStyle::default, |r| r.style);
+            let overlay = marks
+                .get(marks.partition_point(|(r, _)| r.end <= start))
+                .filter(|(r, _)| r.contains(&start))
+                .map(|(_, mark)| *mark);
+            let mut base = inline_style(inline, surface);
+            let code_background = inline
+                .monospace
+                .then(|| base.background_color.take())
+                .flatten();
+            let style = SpanStyle {
+                highlight: overlay.map_or(base, |mark| base.highlight(mark)),
+                monospace: inline.monospace,
+                code_background,
+            };
+            (style != SpanStyle::default())
+                .then_some((start - source.start..pair[1] - source.start, style))
+        })
+        .collect()
+}
+
+fn inline_style(style: InlineStyle, surface: TextSurface) -> HighlightStyle {
+    let background = style.background.map(gpui::rgb).or_else(|| {
+        style.monospace.then(|| {
+            surface.background.blend(gpui::Rgba {
+                a: 0.14,
+                ..surface.foreground
+            })
+        })
+    });
+    let authored = style.color.map(gpui::rgb);
+    let ink = (authored.is_some() || background.is_some()).then(|| {
+        let backgrounds = [
+            Some(background.unwrap_or(surface.background)),
+            surface.hover.filter(|_| background.is_none()),
+        ];
+        let readability = |ink| {
+            backgrounds
+                .into_iter()
+                .flatten()
+                .map(|background| contrast(ink, background))
+                .fold(f32::INFINITY, f32::min)
+        };
+        let black = gpui::rgb(0x000000);
+        let white = gpui::rgb(0xffffff);
+        authored
+            .into_iter()
+            .chain([surface.foreground])
+            .find(|&color| readability(color) >= 4.5)
+            .unwrap_or_else(|| {
+                if readability(black) >= readability(white) {
+                    black
+                } else {
+                    white
+                }
+            })
+    });
+    HighlightStyle {
+        color: ink.map(Into::into),
+        background_color: background.map(Into::into),
+        font_weight: style
+            .weight
+            .map(|weight| gpui::FontWeight(f32::from(weight))),
+        font_style: style.italic.map(|italic| {
+            if italic {
+                gpui::FontStyle::Italic
+            } else {
+                gpui::FontStyle::Normal
+            }
+        }),
+        underline: style.underline.then_some(gpui::UnderlineStyle {
+            thickness: px(1.),
+            ..Default::default()
+        }),
+        strikethrough: style.strike.then_some(gpui::StrikethroughStyle {
+            thickness: px(1.),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn contrast(a: gpui::Rgba, b: gpui::Rgba) -> f32 {
+    let channel = |value: f32| {
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = |color: gpui::Rgba| {
+        0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+    };
+    let a = luminance(a) + 0.05;
+    let b = luminance(b) + 0.05;
+    a.max(b) / a.min(b)
 }
 
 pub fn path(
@@ -56,7 +614,7 @@ pub fn path(
         .map_or(0, |index| index + 1);
     fitted_text(font_size, line_height, move |width, window| {
         if width <= 0. {
-            return StyledText::new(String::new());
+            return StyledText::new(String::new()).into_any_element();
         }
         let mut boundaries: Vec<_> = body
             .grapheme_indices(true)
@@ -102,7 +660,9 @@ pub fn path(
                 .unwrap_or(ordinary)
         };
         let runs = runs(&fitted);
-        StyledText::new(fitted.text).with_runs(runs)
+        StyledText::new(fitted.text)
+            .with_runs(runs)
+            .into_any_element()
     })
 }
 
@@ -321,7 +881,7 @@ fn fit_path(
 fn fitted_text(
     font_size: f32,
     line_height: f32,
-    fit: impl FnOnce(f32, &Window) -> StyledText + 'static,
+    fit: impl FnOnce(f32, &Window) -> gpui::AnyElement + 'static,
 ) -> impl gpui::IntoElement {
     canvas(
         move |bounds, window, cx| {
@@ -365,5 +925,218 @@ fn highlight_style(palette: Palette) -> HighlightStyle {
         color: Some(palette.button_text.into()),
         background_color: Some(palette.accent.into()),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod rich_style_tests {
+    use super::*;
+
+    #[test]
+    fn crop_rebases_styles_and_search_highlight_preserves_weight() {
+        let palette = Palette::for_id("indigo");
+        let rich = [StyledSpan {
+            range: 3..10,
+            style: InlineStyle {
+                weight: Some(700),
+                italic: Some(true),
+                monospace: true,
+                ..Default::default()
+            },
+        }];
+        let search = highlight_style(palette);
+        let spans = merge_styles(
+            4..12,
+            &rich,
+            &[(6..8, search)],
+            TextSurface::row(palette, false),
+        );
+        assert_eq!(
+            spans
+                .iter()
+                .map(|(range, _)| range.clone())
+                .collect::<Vec<_>>(),
+            [0..2, 2..4, 4..6]
+        );
+        assert!(spans.iter().all(|(_, style)| style.monospace
+            && style.highlight.font_weight == Some(gpui::FontWeight::BOLD)));
+        assert_eq!(
+            spans[1].1.highlight.font_style,
+            Some(gpui::FontStyle::Italic)
+        );
+        assert_eq!(
+            spans[1].1.highlight.background_color,
+            search.background_color
+        );
+        assert_eq!(spans[0].1.highlight.background_color, None);
+        assert!(spans[0].1.code_background.is_some());
+        assert_eq!(spans[0].1.code_background, spans[1].1.code_background);
+        let runs = styled_runs(8, &TextStyle::default(), spans);
+        assert_eq!(
+            runs[0].font.family.as_ref(),
+            if cfg!(target_os = "macos") {
+                "Menlo"
+            } else {
+                "Consolas"
+            }
+        );
+    }
+
+    #[test]
+    fn fenced_summary_uses_first_code_line_and_keeps_generated_dots_unstyled() {
+        let body = "\r\n```rust\r\n\r\n  \r\n  代码();\r\n  more();\r\n```";
+        let start = body.find("rust\r\n").unwrap() + "rust\r\n".len();
+        let rich = [StyledSpan {
+            range: start..body.rfind("```").unwrap(),
+            style: InlineStyle {
+                monospace: true,
+                ..Default::default()
+            },
+        }];
+        let (summary, source) = record_summary(body, &rich);
+        assert_eq!(&body[source.clone()], "  代码();");
+        assert_eq!(summary, "  代码(); ...");
+        let spans = merge_styles(
+            source,
+            &rich,
+            &[],
+            TextSurface::row(Palette::for_id("indigo"), false),
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&summary[spans[0].0.clone()], "  代码();");
+    }
+
+    #[test]
+    fn fenced_summary_accepts_cr_and_separate_code_line_spans() {
+        let body = "~~~rust\r\r  first();\r  second();\r~~~";
+        let monospace = InlineStyle {
+            monospace: true,
+            color: Some(0x335577),
+            ..Default::default()
+        };
+        let mut rich = vec![StyledSpan {
+            range: 0..body.find("first();").unwrap(),
+            style: InlineStyle {
+                color: monospace.color,
+                ..Default::default()
+            },
+        }];
+        rich.extend(["first();", "second();"].map(|line| {
+            let start = body.find(line).unwrap();
+            StyledSpan {
+                range: start..start + line.len(),
+                style: monospace,
+            }
+        }));
+        let (summary, source) = record_summary(body, &rich);
+        assert_eq!(&body[source], "  first();");
+        assert_eq!(summary, "  first(); ...");
+    }
+
+    #[test]
+    fn fenced_summary_skips_a_monospace_opening_fence_and_blank_lines() {
+        let body = "  ````rust\r\n\r\n\t\r\n    代码();\r\n````";
+        let rich = [StyledSpan {
+            range: 0..body.len(),
+            style: InlineStyle {
+                monospace: true,
+                ..Default::default()
+            },
+        }];
+        let (summary, source) = record_summary(body, &rich);
+        assert_eq!(&body[source], "    代码();");
+        assert_eq!(summary, "    代码(); ...");
+    }
+
+    #[test]
+    fn fenced_summary_rejects_a_closing_fence_and_an_invalid_opener() {
+        for body in ["```rust\n\t \n   ```` \t\ntext", "```bad`info\ncode"] {
+            let rich = [StyledSpan {
+                range: 0..body.len(),
+                style: InlineStyle {
+                    monospace: true,
+                    ..Default::default()
+                },
+            }];
+            let (_, source) = record_summary(body, &rich);
+            assert_eq!(source.start, 0);
+        }
+    }
+
+    #[test]
+    fn flattened_excerpt_remaps_search_and_styles_after_crlf() {
+        let body = "前\r\n\tİ码\r\n后";
+        let start = body.find('İ').unwrap();
+        let rich = [StyledSpan {
+            range: start..start + "İ码".len(),
+            style: InlineStyle {
+                monospace: true,
+                ..Default::default()
+            },
+        }];
+        let (text, spans, hits) =
+            single_line_excerpt(body, &rich, vec![start..start + 'İ'.len_utf8()]);
+        assert_eq!(text, "前  İ码 后");
+        assert_eq!(&text[spans[0].range.clone()], "İ码");
+        assert_eq!(&text[hits[0].clone()], "İ");
+    }
+
+    #[test]
+    fn bright_clipboard_background_gets_readable_ink_on_dark_theme() {
+        let palette = Palette::for_id("graphite");
+        let background = gpui::rgb(0xffff00);
+        let style = inline_style(
+            InlineStyle {
+                background: Some(0xffff00),
+                ..Default::default()
+            },
+            TextSurface::preview(palette),
+        );
+        assert_eq!(style.background_color, Some(background.into()));
+        assert_eq!(style.color, Some(gpui::rgb(0).into()));
+    }
+
+    #[test]
+    fn rich_ink_uses_selected_hover_and_preview_backgrounds() {
+        let palette = Palette::for_id("graphite");
+        let authored = InlineStyle {
+            color: Some(0x959ca8),
+            ..Default::default()
+        };
+        assert!(contrast(gpui::rgb(0x959ca8), palette.bg) >= 4.5);
+        assert_eq!(
+            inline_style(authored, TextSurface::row(palette, false)).color,
+            Some(palette.text.into())
+        );
+        assert_eq!(
+            inline_style(authored, TextSurface::row(palette, true)).color,
+            Some(palette.selected.into())
+        );
+        assert_eq!(
+            inline_style(authored, TextSurface::preview(palette)).color,
+            Some(palette.text.into())
+        );
+
+        let readable = InlineStyle {
+            color: Some(0x9ca3af),
+            ..authored
+        };
+        assert_eq!(
+            inline_style(readable, TextSurface::row(palette, false)).color,
+            readable.color.map(|color| gpui::rgb(color).into())
+        );
+        let preview_code = inline_style(
+            InlineStyle {
+                monospace: true,
+                ..readable
+            },
+            TextSurface::preview(palette),
+        );
+        assert!(
+            contrast(
+                preview_code.color.unwrap().into(),
+                preview_code.background_color.unwrap().into()
+            ) >= 4.5
+        );
     }
 }

@@ -1449,7 +1449,6 @@ impl Panel {
                             .min_w_0()
                             .flex_1()
                             .when(reserve_path_width, |d| d.min_w(px(40.)))
-                            .when(!has_paths, |d| d.truncate())
                             .text_color(if !record.title.is_empty() {
                                 p.muted
                             } else if selected {
@@ -1467,23 +1466,16 @@ impl Panel {
                                 )
                                 .into_any_element()
                             } else {
-                                let body = tp_core::browse::record_list_text(
-                                    &record,
+                                crate::highlight::record_line(
+                                    &record.body,
+                                    tp_desktop::rich_text::styles(&self.store, &record),
                                     &self.session.search,
                                     self.snapshot.settings.remove_trailing_newlines,
-                                );
-                                if self.session.search.is_empty() {
-                                    crate::highlight::text(body, "", p).into_any_element()
-                                } else {
-                                    crate::highlight::excerpt(
-                                        body,
-                                        self.session.search.clone(),
-                                        p,
-                                        12.5 * font_scale,
-                                        17. * font_scale,
-                                    )
-                                    .into_any_element()
-                                }
+                                    p,
+                                    selected,
+                                    12.5 * font_scale,
+                                    17. * font_scale,
+                                )
                             }),
                     )
                     .when(!note.is_empty(), |d| {

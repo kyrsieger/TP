@@ -183,6 +183,48 @@
       "terms_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
     },
     {
+      "name": "rclip-codepage",
+      "version": "0.1.0",
+      "declared_license": "MIT OR Apache-2.0",
+      "license": "Apache-2.0",
+      "authors": [
+        "Felix Schütt <felix.schuett@maps4print.com>"
+      ],
+      "crate_sha256": "03b479f8baadf78efd25b8a252cf6e6926f53f26f25578bb0e4316e9a481abff",
+      "source_url": "https://crates.io/api/v1/crates/rclip-codepage/0.1.0/download",
+      "terms_url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "terms_file": "Apache-2.0.txt",
+      "terms_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "name": "rclip-core",
+      "version": "0.1.0",
+      "declared_license": "MIT OR Apache-2.0",
+      "license": "Apache-2.0",
+      "authors": [
+        "Felix Schütt <felix.schuett@maps4print.com>"
+      ],
+      "crate_sha256": "6414ce752a0d18ee3d000b6c76fccbc30e90b93c2a8c1e7fdd855ab9b7ea0af6",
+      "source_url": "https://crates.io/api/v1/crates/rclip-core/0.1.0/download",
+      "terms_url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "terms_file": "Apache-2.0.txt",
+      "terms_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "name": "rclip-rtf",
+      "version": "0.1.0",
+      "declared_license": "MIT OR Apache-2.0",
+      "license": "Apache-2.0",
+      "authors": [
+        "Felix Schütt <felix.schuett@maps4print.com>"
+      ],
+      "crate_sha256": "e64929d6244eea54b6ae4276d5724ae8833c269b8156dd63d48b4f13d39a78ed",
+      "source_url": "https://crates.io/api/v1/crates/rclip-rtf/0.1.0/download",
+      "terms_url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "terms_file": "Apache-2.0.txt",
+      "terms_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
       "name": "rust-i18n-macro",
       "version": "3.1.5",
       "declared_license": "MIT",

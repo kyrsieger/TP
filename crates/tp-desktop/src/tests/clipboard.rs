@@ -21,7 +21,7 @@ fn capture_stores_original_before_normalizing_and_reuses_record_identity() {
     ingest_capture(
         &store,
         &changed,
-        Captured::Text(original.into()),
+        Captured::Text(original.into(), RichText::default()),
         Some(1),
         true,
         |body, text| {
@@ -38,7 +38,7 @@ fn capture_stores_original_before_normalizing_and_reuses_record_identity() {
     ingest_capture(
         &store,
         &changed,
-        Captured::Text(original.into()),
+        Captured::Text(original.into(), RichText::default()),
         Some(2),
         false,
         |_, _| Ok(false),
@@ -50,6 +50,60 @@ fn capture_stores_original_before_normalizing_and_reuses_record_identity() {
     assert_eq!(snapshot.records[0].created_at, first.created_at);
     assert!(snapshot.records[0].favorite);
     assert_eq!(snapshot.records[0].expires_at, None);
+}
+
+#[test]
+fn repeated_text_keeps_its_record_and_uses_the_latest_formats() {
+    use std::sync::Arc;
+    let store = Arc::new(crate::test_support::test_store());
+    let changed: crate::Changed = Arc::new(|| {});
+    let body = "https://example.com";
+    let saved = || {
+        store
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, clipboard_html, clipboard_rtf FROM records",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<Vec<u8>>>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let mut id = None;
+    for (html, rtf) in [
+        (Some(b"<b>https://example.com</b>".to_vec()), None),
+        (None, Some(br"{\rtf1\i https://example.com}".to_vec())),
+        (None, None),
+    ] {
+        ingest_capture(
+            &store,
+            &changed,
+            Captured::Text(
+                body.into(),
+                RichText {
+                    html: html.clone(),
+                    rtf: rtf.clone(),
+                },
+            ),
+            None,
+            false,
+            |_, _| Ok(false),
+        )
+        .unwrap();
+        let (saved_id, saved_html, saved_rtf) = saved();
+        assert_eq!((saved_html, saved_rtf), (html, rtf));
+        assert_eq!(&saved_id, id.get_or_insert_with(|| saved_id.clone()));
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot.records.len(), 1);
+        assert_eq!(snapshot.records[0].kind, "link");
+    }
 }
 
 #[test]

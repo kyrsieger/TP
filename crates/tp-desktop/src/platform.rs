@@ -9,6 +9,8 @@ use std::{
 use active_win_pos_rs::get_active_window;
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
+use crate::clipboard_text::{self, RichText};
+
 #[cfg(windows)]
 pub fn reveal_files(groups: &BTreeMap<PathBuf, Vec<PathBuf>>) -> std::io::Result<()> {
     use std::{io, os::windows::ffi::OsStrExt};
@@ -477,54 +479,217 @@ pub fn clipboard_revision() -> Option<u64> {
 }
 
 #[cfg(windows)]
+struct ClipboardOwner(windows::Win32::Foundation::HWND);
+
+#[cfg(windows)]
+impl Drop for ClipboardOwner {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+    }
+}
+
+#[cfg(windows)]
+fn clipboard_owner() -> std::io::Result<ClipboardOwner> {
+    use windows::{
+        core::w,
+        Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE},
+    };
+    // EmptyClipboard needs a non-null owner to allow subsequent SetClipboardData calls.
+    unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!("TP Clipboard"),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+    }
+    .map(ClipboardOwner)
+    .map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+#[cfg(windows)]
+fn clipboard_io_error(e: clipboard_win::ErrorCode) -> std::io::Error {
+    std::io::Error::other(e.to_string())
+}
+
+#[cfg(windows)]
+fn register_text_format(name: &str) -> std::io::Result<u32> {
+    clipboard_win::register_format(name)
+        .map(|format| format.get())
+        .ok_or_else(std::io::Error::last_os_error)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_clipboard_text() -> Option<(String, RichText, Option<u64>)> {
+    use clipboard_win::{is_format_avail, raw, Clipboard};
+
+    let _clipboard = Clipboard::new_attempts(10).ok()?;
+    let mut text = Vec::new();
+    raw::get_string(&mut text).ok()?;
+    let read_format = |name| {
+        let format = register_text_format(name).ok()?;
+        if !is_format_avail(format) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        raw::get_vec(format, &mut bytes).ok()?;
+        (!bytes.is_empty()).then_some(bytes)
+    };
+    let rich = RichText {
+        html: read_format("HTML Format"),
+        rtf: read_format("Rich Text Format"),
+    };
+    Some((String::from_utf8(text).ok()?, rich, clipboard_revision()))
+}
+
+#[cfg(windows)]
+pub(crate) fn write_clipboard_text(text: &str, rich: &RichText) -> std::io::Result<Option<u64>> {
+    use crate::clipboard_diagnostics::event;
+    use clipboard_win::{options, raw, Clipboard};
+    use serde_json::json;
+
+    if text.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            tp_core::i18n::tr("Windows 剪贴板纯文本不支持空字符"),
+        ));
+    }
+    let html = rich.html.as_deref().and_then(|bytes| {
+        let encoded = clipboard_text::windows_clipboard_html(bytes);
+        if encoded.is_none() {
+            event("clipboard_html_skipped", || json!({"bytes": bytes.len()}));
+        }
+        encoded
+    });
+    let rtf = rich.rtf.as_deref().filter(|bytes| !bytes.is_empty());
+    let formats =
+        [("HTML Format", html.as_deref()), ("Rich Text Format", rtf)].map(|(name, bytes)| {
+            let bytes = bytes?;
+            match register_text_format(name) {
+                Ok(format) => Some((format, bytes)),
+                Err(error) => {
+                    event(
+                        "clipboard_register_failed",
+                        || json!({"format": name, "error": error.to_string()}),
+                    );
+                    None
+                }
+            }
+        });
+    let owner = clipboard_owner()?;
+    let clipboard = Clipboard::new_attempts_for(owner.0 .0, 10).map_err(clipboard_io_error)?;
+    raw::empty().map_err(clipboard_io_error)?;
+    for (format, bytes) in formats.into_iter().flatten() {
+        if let Err(error) = raw::set_without_clear(format, bytes) {
+            event(
+                "clipboard_rich_write_failed",
+                || json!({"format": format, "error": error.to_string()}),
+            );
+        }
+    }
+    raw::set_string_with(text, options::NoClear).map_err(clipboard_io_error)?;
+    // Closing publishes the formats and can advance the sequence number.
+    drop(clipboard);
+    drop(owner);
+    Ok(clipboard_revision())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_clipboard_text() -> Option<(String, RichText, Option<u64>)> {
+    use objc2_app_kit::{
+        NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeString,
+    };
+    objc2::rc::autoreleasepool(|_| {
+        let board = NSPasteboard::generalPasteboard();
+        let revision = board.changeCount();
+        // Keep AppKit's combined plain text for multi-item copies. Rich data
+        // from one item would not describe that combined text.
+        let text = board.stringForType(unsafe { NSPasteboardTypeString })?;
+        let items = board.pasteboardItems()?;
+        if items.len() != 1 {
+            return (board.changeCount() == revision)
+                .then(|| (text.to_string(), RichText::default(), Some(revision as u64)));
+        }
+        let item = items.iter().next()?;
+        let read_format = |kind| {
+            let bytes = item.dataForType(kind)?.to_vec();
+            (!bytes.is_empty()).then_some(bytes)
+        };
+        let rich = RichText {
+            html: read_format(unsafe { NSPasteboardTypeHTML }),
+            rtf: read_format(unsafe { NSPasteboardTypeRTF }),
+        };
+        (board.changeCount() == revision).then(|| (text.to_string(), rich, Some(revision as u64)))
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn write_clipboard_text(text: &str, rich: &RichText) -> std::io::Result<Option<u64>> {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{
+        NSPasteboard, NSPasteboardItem, NSPasteboardTypeHTML, NSPasteboardTypeRTF,
+        NSPasteboardTypeString,
+    };
+    use objc2_foundation::{NSArray, NSData, NSString};
+
+    objc2::rc::autoreleasepool(|_| {
+        let write_error = || std::io::Error::other(tp_core::i18n::tr("写回剪贴板格式失败"));
+        let item = NSPasteboardItem::new();
+        let html = rich.html.as_deref().filter(|bytes| !bytes.is_empty());
+        let converted;
+        let html = match html {
+            Some(bytes) if bytes.starts_with(b"Version:") => {
+                converted = clipboard_text::windows_html_to_macos(bytes);
+                converted.as_deref().map(str::as_bytes)
+            }
+            other => other,
+        };
+        for (kind, bytes) in [
+            (unsafe { NSPasteboardTypeHTML }, html),
+            (unsafe { NSPasteboardTypeRTF }, rich.rtf.as_deref()),
+        ] {
+            if let Some(bytes) = bytes {
+                if !item.setData_forType(&NSData::with_bytes(bytes), kind) {
+                    return Err(write_error());
+                }
+            }
+        }
+        if !item.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }) {
+            return Err(write_error());
+        }
+        let board = NSPasteboard::generalPasteboard();
+        let items = NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)]);
+        board.clearContents();
+        if !board.writeObjects(&items) {
+            return Err(write_error());
+        }
+        Ok(Some(board.changeCount() as u64))
+    })
+}
+
+#[cfg(windows)]
 pub fn normalize_clipboard_text(
     revision: Option<u64>,
     original: &str,
     text: &str,
 ) -> std::io::Result<bool> {
     use crate::clipboard_diagnostics::{event, text_metadata};
-    use clipboard_win::{formats, options, raw, register_format, Clipboard};
+    use clipboard_win::{formats, options, raw, Clipboard};
     use serde_json::json;
     event(
         "normalize_begin",
         || json!({"revision": revision, "current_revision": clipboard_revision(), "original": text_metadata(original), "cleaned": text_metadata(text)}),
     );
-    let io_err = |e: clipboard_win::ErrorCode| std::io::Error::other(e.to_string());
-    use windows::{
-        core::w,
-        Win32::{
-            Foundation::HWND,
-            UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE},
-        },
-    };
-    struct ClipboardOwner(HWND);
-    impl Drop for ClipboardOwner {
-        fn drop(&mut self) {
-            let _ = unsafe { DestroyWindow(self.0) };
-        }
-    }
-    // Use a real owner window for this transaction. NULL ownership cannot safely
-    // take over another application's clipboard and is unsuitable for rewrites.
-    let owner = ClipboardOwner(
-        unsafe {
-            CreateWindowExW(
-                Default::default(),
-                w!("STATIC"),
-                w!("TP Clipboard"),
-                Default::default(),
-                0,
-                0,
-                0,
-                0,
-                Some(HWND_MESSAGE),
-                None,
-                None,
-                None,
-            )
-        }
-        .map_err(|e| std::io::Error::other(e.to_string()))?,
-    );
-    let _clipboard = Clipboard::new_attempts_for(owner.0 .0, 10).map_err(io_err)?;
+    let owner = clipboard_owner()?;
+    let _clipboard = Clipboard::new_attempts_for(owner.0 .0, 10).map_err(clipboard_io_error)?;
     if revision.is_none() || clipboard_revision() != revision {
         event(
             "normalize_stale",
@@ -575,36 +740,20 @@ pub fn normalize_clipboard_text(
         );
         retained.push((format, bytes));
     }
-    let html_format = register_format("HTML Format")
-        .ok_or_else(|| std::io::Error::other(tp_core::i18n::tr("无法注册 HTML 剪贴板格式")))?
-        .get();
-    let rtf_format = register_format("Rich Text Format")
-        .ok_or_else(|| std::io::Error::other(tp_core::i18n::tr("无法注册 RTF 剪贴板格式")))?
-        .get();
-    let html = retained
-        .iter()
-        .find(|(format, _)| *format == html_format)
-        .map(|(_, bytes)| {
-            crate::clipboard_text::trim_windows_html(bytes).ok_or_else(|| {
-                std::io::Error::other(tp_core::i18n::tr("HTML 剪贴板偏移无效，保留原始复制内容"))
-            })
-        })
-        .transpose()?;
-    let rtf = retained
-        .iter()
-        .find(|(format, _)| *format == rtf_format)
-        .map(|(_, bytes)| crate::clipboard_text::trim_rtf(bytes));
+    let html_format = register_text_format("HTML Format")?;
+    let rtf_format = register_text_format("Rich Text Format")?;
     let mut changed = original != text;
     for (format, bytes) in &mut retained {
-        if *format == html_format {
-            let updated = html.as_ref().unwrap();
-            changed |= bytes != updated;
-            *bytes = updated.clone();
-        }
-        if *format == rtf_format {
-            let updated = rtf.as_ref().unwrap();
-            changed |= bytes != updated;
-            *bytes = updated.clone();
+        let updated = if *format == html_format {
+            clipboard_text::trim_windows_html(bytes)
+        } else if *format == rtf_format {
+            Some(clipboard_text::trim_rtf(bytes))
+        } else {
+            None
+        };
+        if let Some(updated) = updated {
+            changed |= *bytes != updated;
+            *bytes = updated;
         }
     }
     if !changed {
@@ -655,6 +804,14 @@ pub fn normalize_clipboard_text(
         if revision.is_none() || Some(board.changeCount() as u64) != revision {
             return Ok(false);
         }
+        // declareTypes writes one item. Avoid collapsing separate items that
+        // can provide different values for the same pasteboard type.
+        if !board
+            .pasteboardItems()
+            .is_some_and(|items| items.len() == 1)
+        {
+            return Ok(false);
+        }
         if board
             .stringForType(unsafe { NSPasteboardTypeString })
             .map(|s| s.to_string())
@@ -672,17 +829,20 @@ pub fn normalize_clipboard_text(
             let value = board
                 .dataForType(&kind)
                 .ok_or_else(|| std::io::Error::other(tp_core::i18n::tr("无法保留剪贴板格式")))?;
-            let bytes = if &*kind == unsafe { NSPasteboardTypeHTML } {
-                let source = String::from_utf8(value.to_vec()).map_err(std::io::Error::other)?;
-                crate::clipboard_text::trim_html(&source).into_bytes()
+            let bytes = value.to_vec();
+            let updated = if &*kind == unsafe { NSPasteboardTypeHTML } {
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .map(|source| clipboard_text::trim_html(source).into_bytes())
             } else if &*kind == unsafe { NSPasteboardTypeRTF } {
-                crate::clipboard_text::trim_rtf(&value.to_vec())
+                Some(clipboard_text::trim_rtf(&bytes))
             } else if &*kind == unsafe { NSPasteboardTypeString } {
-                text.as_bytes().to_vec()
+                Some(text.as_bytes().to_vec())
             } else {
-                value.to_vec()
+                None
             };
-            changed |= bytes != value.to_vec();
+            changed |= updated.as_ref().is_some_and(|updated| updated != &bytes);
+            let bytes = updated.unwrap_or(bytes);
             data.push((kind, NSData::with_bytes(&bytes)));
         }
         if Some(board.changeCount() as u64) != revision {

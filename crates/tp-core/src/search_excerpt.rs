@@ -41,20 +41,31 @@ impl PreparedExcerpt {
     }
 
     pub fn fit(&self, width: f32, mut measure: impl FnMut(&str) -> f32) -> String {
-        let Some(hit) = &self.hit else {
-            return self.text.clone();
-        };
-        if width <= 0. {
-            return String::new();
-        }
-        let range = fit_range_around_hit(&self.boundaries, hit, width, |range, ellipses| {
+        let range = self.fit_range(width, |range, ellipses| {
             if ellipses {
                 measure(&format_range(&self.text, range))
             } else {
                 measure(&self.text[range])
             }
         });
+        if width <= 0. && self.hit.is_some() {
+            return String::new();
+        }
         format_range(&self.text, range)
+    }
+
+    pub fn fit_range(
+        &self,
+        width: f32,
+        measure: impl FnMut(Range<usize>, bool) -> f32,
+    ) -> Range<usize> {
+        let Some(hit) = &self.hit else {
+            return 0..self.text.len();
+        };
+        if width <= 0. {
+            return 0..0;
+        }
+        fit_range_around_hit(&self.boundaries, hit, width, measure)
     }
 }
 

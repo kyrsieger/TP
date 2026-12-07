@@ -1,4 +1,25 @@
 use serde::{Deserialize, Serialize};
+use std::{
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InlineStyle {
+    pub weight: Option<u16>,
+    pub italic: Option<bool>,
+    pub underline: bool,
+    pub strike: bool,
+    pub monospace: bool,
+    pub color: Option<u32>,
+    pub background: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyledSpan {
+    pub range: Range<usize>,
+    pub style: InlineStyle,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,6 +36,9 @@ pub struct Record {
     pub id: String,
     pub kind: String,
     pub body: String,
+    /// Load rich formats only when a row or preview needs their display styles.
+    #[serde(skip)]
+    pub rich_styles: Option<Arc<OnceLock<Vec<StyledSpan>>>>,
     pub title: String,
     pub files: Vec<FileItem>,
     pub favorite: bool,

@@ -9,6 +9,7 @@ use super::{
     storage::{settings, Store},
 };
 use crate::clipboard_diagnostics::{event, text_metadata};
+use crate::clipboard_text::RichText;
 use crate::platform;
 use clipboard_rs::{
     common::RustImage, Clipboard, ClipboardContext, ClipboardHandler, RustImageData,
@@ -86,19 +87,24 @@ fn normalize_copied_text(
 
 pub fn write_record(store: &Store, id: String) -> Result<()> {
     let _data = store.read_data()?;
-    let (kind, body, files, mode, remove_trailing_newlines): (
-        String,
-        String,
-        String,
-        String,
-        bool,
-    ) = {
+    let (kind, body, files, mode, mut rich, remove_trailing_newlines) = {
         let conn = store.db.lock().map_err(err)?;
-        let (kind, body, files, mode) = conn
+        let (kind, body, files, mode, rich) = conn
             .query_row(
-                "SELECT kind,body,files,storage_mode FROM records WHERE id=?1",
+                "SELECT kind,body,files,storage_mode,clipboard_html,clipboard_rtf FROM records WHERE id=?1",
                 [&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        RichText {
+                            html: r.get(4)?,
+                            rtf: r.get(5)?,
+                        },
+                    ))
+                },
             )
             .map_err(err)?;
         (
@@ -106,6 +112,7 @@ pub fn write_record(store: &Store, id: String) -> Result<()> {
             body,
             files,
             mode,
+            rich,
             settings(&conn)?.remove_trailing_newlines,
         )
     };
@@ -114,8 +121,12 @@ pub fn write_record(store: &Store, id: String) -> Result<()> {
     match kind.as_str() {
         "text" | "link" | "color" => {
             let (text, digest) = text_writeback(&body, remove_trailing_newlines);
-            *store.suppressed_digest.lock().map_err(err)? = Some((digest, None));
-            ctx.set_text(text.to_owned()).map_err(err)?;
+            if remove_trailing_newlines {
+                rich.trim_trailing_whitespace();
+            }
+            let mut suppressed = store.suppressed_digest.lock().map_err(err)?;
+            let revision = platform::write_clipboard_text(text, &rich).map_err(err)?;
+            *suppressed = Some((digest, revision));
         }
         "image" if files.is_empty() => {
             let path = store
@@ -150,8 +161,10 @@ pub fn write_record(store: &Store, id: String) -> Result<()> {
         }
         _ => return Err(tp_core::i18n::tr("不支持的记录类型").into()),
     }
-    if let Some((_, revision)) = store.suppressed_digest.lock().map_err(err)?.as_mut() {
-        *revision = platform::clipboard_revision();
+    if !matches!(kind.as_str(), "text" | "link" | "color") {
+        if let Some((_, revision)) = store.suppressed_digest.lock().map_err(err)?.as_mut() {
+            *revision = platform::clipboard_revision();
+        }
     }
     store
         .db
@@ -165,11 +178,10 @@ pub fn write_record(store: &Store, id: String) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone)]
 enum Captured {
     Files(Vec<String>),
     Image(Vec<u8>),
-    Text(String),
+    Text(String, RichText),
 }
 
 pub fn ingest(
@@ -181,15 +193,29 @@ pub fn ingest(
     let revision = platform::clipboard_revision();
     event("capture_begin", || json!({"revision": revision}));
     let files = ctx.get_files().unwrap_or_default();
-    let capture = if !files.is_empty() {
-        Captured::Files(files)
-    } else if let Ok(image) = ctx.get_image() {
-        Captured::Image(image.to_png().map_err(err)?.get_bytes().to_vec())
-    } else if let Ok(text) = ctx.get_text() {
-        Captured::Text(text)
+    let (capture, revision) = if !files.is_empty() {
+        (Captured::Files(files), revision)
     } else {
-        event("capture_unreadable", || json!({"revision": revision}));
-        return Ok(());
+        // Document editors can also offer a bitmap preview of styled text.
+        // Prefer the text in that case, while keeping image priority for plain text.
+        match platform::read_clipboard_text() {
+            Some((body, rich, revision)) if !body.is_empty() && !rich.is_empty() => {
+                (Captured::Text(body, rich), revision)
+            }
+            text => {
+                if let Ok(image) = ctx.get_image() {
+                    (
+                        Captured::Image(image.to_png().map_err(err)?.get_bytes().to_vec()),
+                        revision,
+                    )
+                } else if let Some((body, rich, revision)) = text {
+                    (Captured::Text(body, rich), revision)
+                } else {
+                    event("capture_unreadable", || json!({"revision": revision}));
+                    return Ok(());
+                }
+            }
+        }
     };
     ingest_capture_locked(
         store,
@@ -211,7 +237,7 @@ fn ingest_capture_locked(
     sensitive: bool,
     normalize: impl FnOnce(&str, &str) -> Result<bool>,
 ) -> Result<()> {
-    let (kind, body, file_items, image_bytes, digest) = match capture {
+    let (kind, body, file_items, image_bytes, digest, rich) = match capture {
         Captured::Files(files) => {
             if files
                 .iter()
@@ -234,6 +260,7 @@ fn ingest_capture_locked(
                     .collect(),
                 None,
                 digest,
+                RichText::default(),
             )
         }
         Captured::Image(bytes) => {
@@ -244,15 +271,16 @@ fn ingest_capture_locked(
                 Vec::new(),
                 Some(bytes),
                 digest,
+                RichText::default(),
             )
         }
-        Captured::Text(text) => {
+        Captured::Text(text, rich) => {
             if text.is_empty() {
                 return Ok(());
             }
             let kind = text_kind(&text);
             let digest = hash(kind, text.as_bytes());
-            (kind.into(), text, Vec::new(), None, digest)
+            (kind.into(), text, Vec::new(), None, digest, rich)
         }
     };
     event(
@@ -281,16 +309,16 @@ fn ingest_capture_locked(
             .map_err(err)?;
         if existing.is_some() {
             conn.execute(
-                "UPDATE records SET used_at=?1,expires_at=?2 WHERE digest=?3",
-                params![now(), expires, digest],
+                "UPDATE records SET used_at=?1,expires_at=?2,clipboard_html=?3,clipboard_rtf=?4 WHERE digest=?5",
+                params![now(), expires, rich.html, rich.rtf, digest],
             )
             .map_err(err)?;
         } else {
             let created_at = now();
-            conn.execute("INSERT INTO records(id,digest,kind,body,files,used_at,created_at,expires_at,storage_mode,status) VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9)",
+            conn.execute("INSERT INTO records(id,digest,kind,body,files,used_at,created_at,expires_at,storage_mode,status,clipboard_html,clipboard_rtf) VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,?10,?11)",
             params![id, digest, kind, body, serde_json::to_string(&file_items).map_err(err)?, created_at, expires,
                 if file_items.is_empty() { "" } else { "reference" },
-                if file_items.is_empty() { "ready" } else { "pending" }]).map_err(err)?;
+                if file_items.is_empty() { "ready" } else { "pending" }, rich.html, rich.rtf]).map_err(err)?;
         }
         existing.is_some()
     };

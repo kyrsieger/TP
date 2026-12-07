@@ -21,6 +21,7 @@ macro_rules! impl_view_render {
 }
 
 mod cleanup_view;
+mod code_background;
 mod font_picker;
 mod highlight;
 mod host;
@@ -37,6 +38,7 @@ mod media_transition;
 mod native_window;
 mod panel;
 mod preview;
+mod rich_text_paint;
 mod selectable_text;
 mod settings_reference;
 mod settings_view;

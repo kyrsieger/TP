@@ -151,6 +151,7 @@ mod tests {
 
     fn record(id: &str, kind: &str) -> Record {
         Record {
+            rich_styles: None,
             id: id.into(),
             kind: kind.into(),
             body: "正文".into(),

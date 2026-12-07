@@ -289,18 +289,16 @@ impl Panel {
                                 )
                                 .into_any_element()
                             } else {
-                                crate::highlight::excerpt(
-                                    tp_core::browse::record_list_text(
-                                        record,
-                                        search,
-                                        self.snapshot.settings.remove_trailing_newlines,
-                                    ),
-                                    search.clone(),
+                                crate::highlight::record_line(
+                                    &record.body,
+                                    &[],
+                                    search,
+                                    self.snapshot.settings.remove_trailing_newlines,
                                     p,
+                                    self.selection.ids.contains(&record.id),
                                     font_size,
                                     line_height,
                                 )
-                                .into_any_element()
                             };
                             footer.child(
                                 div()

@@ -2,6 +2,79 @@
 use crate::platform;
 use clipboard_rs::{Clipboard, ClipboardContent, ClipboardContext};
 
+#[test]
+#[ignore = "uses the real system clipboard; run with an isolated clipboard or external backup"]
+fn native_history_paste_restores_original_rich_text_and_applies_whitespace_setting() {
+    use crate::{
+        clipboard, clipboard_text::RichText, storage::settings, test_support::test_store, Store,
+    };
+    use std::sync::Arc;
+
+    let ctx = ClipboardContext::new().unwrap();
+    let store = Arc::new(test_store());
+    let change: crate::Changed = Arc::new(|| {});
+    let set_remove_whitespace = |store: &Store, enabled| {
+        let conn = store.db.lock().unwrap();
+        let mut config = settings(&conn).unwrap();
+        config.remove_trailing_newlines = enabled;
+        conn.execute(
+            "UPDATE settings SET value=?1 WHERE key='main'",
+            [serde_json::to_string(&config).unwrap()],
+        )
+        .unwrap();
+    };
+    set_remove_whitespace(&store, false);
+
+    let original = "  Bold, italic, underlined link \r\n";
+    let html = "<b style=\"color:red\">  Bold</b>, <i>italic</i>, <a href=\"https://example.com\"><u>underlined link</u></a>&nbsp;<br>";
+    let rtf = r"{\rtf1\ansi{\b   Bold}, {\i italic}, {\ul underlined link} \par}";
+    let formats = RichText {
+        html: Some(html.as_bytes().to_vec()),
+        rtf: Some(rtf.as_bytes().to_vec()),
+    };
+    platform::write_clipboard_text(original, &formats).unwrap();
+    let (copied_text, original_formats, _) = platform::read_clipboard_text().unwrap();
+    assert_eq!(copied_text, original);
+    assert!(original_formats.html.is_some() && original_formats.rtf.is_some());
+
+    clipboard::ingest(&store, &change, &ctx).unwrap();
+    let id = store.snapshot().unwrap().records.remove(0).id;
+    let dir = store.dir.clone();
+    drop(store);
+    let store = Arc::new(Store::open(dir.clone()).unwrap());
+
+    platform::write_clipboard_text("different clipboard content", &RichText::default()).unwrap();
+    clipboard::write_record(&store, id.clone()).unwrap();
+    let (pasted_text, formats, _) = platform::read_clipboard_text().unwrap();
+    assert_eq!(pasted_text, original);
+    assert_eq!(formats.html, original_formats.html);
+    assert_eq!(formats.rtf, original_formats.rtf);
+
+    set_remove_whitespace(&store, true);
+    clipboard::write_record(&store, id).unwrap();
+    assert_eq!(ctx.get_text().unwrap(), original.trim_end());
+    let pasted_html = ctx.get_html().unwrap();
+    for style in [
+        "<b style=\"color:red\">  Bold</b>",
+        "<i>italic</i>",
+        "href=\"https://example.com\"",
+        "<u>underlined link</u>",
+    ] {
+        assert!(pasted_html.contains(style), "{pasted_html}");
+    }
+    assert!(!pasted_html.contains("&nbsp;") && !pasted_html.contains("<br>"));
+    assert_eq!(
+        ctx.get_rich_text().unwrap().trim_end_matches('\0'),
+        r"{\rtf1\ansi{\b   Bold}, {\i italic}, {\ul underlined link}}"
+    );
+    clipboard::ingest(&store, &change, &ctx).unwrap();
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.records.len(), 1);
+    assert_eq!(snapshot.records[0].body, original);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "uses the real system clipboard; run with an external clipboard backup"]
