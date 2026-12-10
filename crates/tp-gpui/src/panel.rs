@@ -1393,6 +1393,13 @@ impl Panel {
                 let has_paths = !record.files.is_empty();
                 let note = thumbnails::record_note(&record);
                 let reserve_path_width = has_paths && !record.title.is_empty() && !note.is_empty();
+                let body_color = if !record.title.is_empty() {
+                    p.muted
+                } else if selected {
+                    p.selected
+                } else {
+                    p.text
+                };
                 div()
                     .flex_1()
                     .min_w_0()
@@ -1449,13 +1456,7 @@ impl Panel {
                             .min_w_0()
                             .flex_1()
                             .when(reserve_path_width, |d| d.min_w(px(40.)))
-                            .text_color(if !record.title.is_empty() {
-                                p.muted
-                            } else if selected {
-                                p.selected
-                            } else {
-                                p.text
-                            })
+                            .text_color(body_color)
                             .child(if has_paths {
                                 crate::highlight::path(
                                     &record.files,
@@ -1472,7 +1473,7 @@ impl Panel {
                                     &self.session.search,
                                     self.snapshot.settings.remove_trailing_newlines,
                                     p,
-                                    selected,
+                                    crate::highlight::TextSurface::row(p, selected, body_color),
                                     12.5 * font_scale,
                                     17. * font_scale,
                                 )

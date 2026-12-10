@@ -1,6 +1,17 @@
 //! Exact base palette values from the existing panel themes.
 use gpui::{rgb, Rgba};
 
+pub fn relative_luminance(color: Rgba) -> f32 {
+    let linear = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126729 * linear(color.r) + 0.7151522 * linear(color.g) + 0.072175 * linear(color.b)
+}
+
 #[cfg(test)]
 mod palette_tests {
     use super::*;

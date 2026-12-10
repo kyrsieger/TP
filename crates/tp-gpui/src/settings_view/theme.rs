@@ -21,17 +21,9 @@ fn strip(id: &str, trigger: bool) -> impl IntoElement {
         p.accent, p.bg, p.surface, p.control, p.soft, p.text, p.muted,
     ];
     // CIELAB lightness is monotonic in relative luminance (D65).
-    let luminance = |color: &gpui::Rgba| {
-        let linear = |v: f32| {
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126729 * linear(color.r) + 0.7151522 * linear(color.g) + 0.072175 * linear(color.b)
-    };
-    colors.sort_by(|a, b| luminance(a).total_cmp(&luminance(b)));
+    colors.sort_by(|a, b| {
+        crate::theme::relative_luminance(*a).total_cmp(&crate::theme::relative_luminance(*b))
+    });
     div()
         .flex()
         .w(px(if trigger { 56. } else { 175. }))

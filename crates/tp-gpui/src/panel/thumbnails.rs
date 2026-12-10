@@ -295,7 +295,11 @@ impl Panel {
                                     search,
                                     self.snapshot.settings.remove_trailing_newlines,
                                     p,
-                                    self.selection.ids.contains(&record.id),
+                                    crate::highlight::TextSurface::row(
+                                        p,
+                                        self.selection.ids.contains(&record.id),
+                                        p.text,
+                                    ),
                                     font_size,
                                     line_height,
                                 )

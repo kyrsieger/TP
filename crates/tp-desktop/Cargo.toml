@@ -11,6 +11,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 clipboard-rs = "0.3.5"
 scraper = { version = "0.27", default-features = false }
 cssparser = "0.37"
+cssparser-color = "0.5"
 encoding_rs = "0.8"
 html5ever = "0.39"
 markdown = "1"
