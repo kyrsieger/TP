@@ -171,7 +171,7 @@ fn batch_actions_change_only_selected_records_and_protect_them_before_cleanup() 
 }
 
 #[test]
-fn pinned_records_sort_by_pin_time_and_unpin_restores_use_order() {
+fn pinned_records_stay_above_unpinned_and_sort_by_last_use() {
     let store = test_store();
     {
         let conn = store.db.lock().unwrap();
@@ -182,15 +182,31 @@ fn pinned_records_sort_by_pin_time_and_unpin_restores_use_order() {
             )
             .unwrap();
         }
-        set_pinned(&conn, "old", true).unwrap();
         set_pinned(&conn, "middle", true).unwrap();
+        set_pinned(&conn, "old", true).unwrap();
     }
     let records = snapshot(&store).unwrap().records;
     assert_eq!(
         records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         vec!["middle", "old", "new"]
     );
-    assert!(records[0].pinned_at > records[1].pinned_at);
+    assert!(records[0].pinned_at < records[1].pinned_at);
+
+    store
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE records SET used_at=2500 WHERE id='old'", [])
+        .unwrap();
+    assert_eq!(
+        snapshot(&store)
+            .unwrap()
+            .records
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["old", "middle", "new"]
+    );
 
     set_pinned(&store.db.lock().unwrap(), "middle", false).unwrap();
     assert_eq!(
@@ -210,7 +226,7 @@ fn pinned_records_sort_by_pin_time_and_unpin_restores_use_order() {
             .iter()
             .map(|r| r.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["new", "middle", "old"]
+        vec!["new", "old", "middle"]
     );
 
     let dir = store.dir.clone();

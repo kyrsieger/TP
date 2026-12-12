@@ -34,7 +34,7 @@ pub fn read_settings(conn: &Connection) -> Result<Settings> {
 }
 
 pub fn read_snapshot(conn: &Connection, dir: &Path) -> Result<Snapshot> {
-    let mut stmt = conn.prepare("SELECT id,kind,body,files,favorite,pinned_at,group_id,used_at,created_at,expires_at,storage_mode,status,preview,title,clipboard_html IS NOT NULL OR clipboard_rtf IS NOT NULL FROM records ORDER BY pinned_at IS NULL, pinned_at DESC, used_at DESC").map_err(err)?;
+    let mut stmt = conn.prepare("SELECT id,kind,body,files,favorite,pinned_at,group_id,used_at,created_at,expires_at,storage_mode,status,preview,title,clipboard_html IS NOT NULL OR clipboard_rtf IS NOT NULL FROM records ORDER BY pinned_at IS NULL, used_at DESC, pinned_at DESC").map_err(err)?;
     let mut records = stmt
         .query_map([], |r| {
             let files: String = r.get(3)?;
