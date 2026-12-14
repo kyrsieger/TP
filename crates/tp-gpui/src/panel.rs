@@ -10,6 +10,7 @@ mod move_menu;
 mod record_display;
 mod record_menu;
 mod resize;
+mod separator;
 mod thumbnails;
 mod toast;
 mod toolbar;
@@ -1345,34 +1346,55 @@ impl Panel {
             }
         });
         list = list.child(div().h(px(layout.offsets[range.start])).flex_shrink_0());
-        let selected_rows: std::collections::HashSet<usize> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| self.selection.ids.contains(&record.id))
-            .map(|(index, _)| index)
-            .collect();
         let font_scale = self.snapshot.settings.font_size as f32 / 13.;
         let mounted: Vec<_> = records
-            .into_iter()
+            .iter()
+            .copied()
             .enumerate()
             .skip(range.start)
             .take(range.len())
-            .map(|(i, r)| (i, r.clone()))
+            .map(|(i, r)| {
+                let next = records.get(i + 1);
+                let style = separator::style(
+                    r.pinned_at.is_some(),
+                    next.map(|n| n.pinned_at.is_some()),
+                    self.selection.ids.contains(&r.id)
+                        || self
+                            .record_edit
+                            .as_ref()
+                            .is_some_and(|edit| edit.id == r.id)
+                        || next.is_some_and(|n| self.selection.ids.contains(&n.id)),
+                );
+                (i, r.clone(), style)
+            })
             .collect();
         self.thumbnails.retain(|id, thumbnail| {
             let keep = mounted
                 .iter()
-                .any(|(_, record)| &record.id == id && thumbnails::has_preview(record));
+                .any(|(_, record, _)| &record.id == id && thumbnails::has_preview(record));
             if !keep {
                 thumbnail.release_image(window);
             }
             keep
         });
-        for (index, record) in mounted {
+        for (index, record, separator) in mounted {
             let id = record.id.clone();
             let context_id = id.clone();
             let hover_id = id.clone();
             let editing = self.record_edit.as_ref().is_some_and(|edit| edit.id == id);
+            let selected = self.selection.ids.contains(&id);
+            let draw_separator = |style| {
+                div()
+                    .absolute()
+                    .left(px(28.))
+                    .right(px(6.))
+                    .bottom_0()
+                    .h(px(1.))
+                    .bg(match style {
+                        separator::Style::Accent => p.accent,
+                        separator::Style::Normal => p.separator,
+                    })
+            };
             if editing && !matches!(record.kind.as_str(), "image" | "video") {
                 list = list.child(
                     div()
@@ -1381,11 +1403,12 @@ impl Panel {
                         .px(px(8.))
                         .flex()
                         .items_center()
-                        .child(self.record_input(&id, window, cx).unwrap()),
+                        .relative()
+                        .child(self.record_input(&id, window, cx).unwrap())
+                        .when_some(separator, |row, style| row.child(draw_separator(style))),
                 );
                 continue;
             }
-            let selected = self.selection.ids.contains(&id);
             let media = matches!(record.kind.as_str(), "image" | "video");
             let content = if media {
                 self.media_content(&record, window, cx)
@@ -1562,22 +1585,7 @@ impl Panel {
                             ),
                     )
                     .child(content)
-                    .when(
-                        !selected
-                            && index + 1 < layout.count()
-                            && !selected_rows.contains(&(index + 1)),
-                        |row| {
-                            row.child(
-                                div()
-                                    .absolute()
-                                    .left(px(28.))
-                                    .right(px(6.))
-                                    .bottom_0()
-                                    .h(px(1.))
-                                    .bg(p.separator),
-                            )
-                        },
-                    )
+                    .when_some(separator, |row, style| row.child(draw_separator(style)))
                     .when(!editing, |row| {
                         row.child(self.record_actions(&record, media, p, cx))
                     }),
