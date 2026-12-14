@@ -25,35 +25,7 @@ pub fn record_line(
         let (summary, source) = record_summary(body, rich);
         let source_len = source.len();
         let spans = merge_styles(source, rich, &[], surface);
-        if spans.is_empty() {
-            return div().truncate().child(summary).into_any_element();
-        }
-        return fitted_text(font_size, line_height, move |width, window| {
-            let base = window.text_style();
-            let boundaries = line_boundaries(&summary[..source_len]);
-            let last = boundaries.len() - 1;
-            let width_of = |end, ellipsis| {
-                let mut content = summary[..end].to_owned();
-                if ellipsis {
-                    content.push('…');
-                }
-                let styles = cropped_styles(&spans, end);
-                measure_line(content, styles, &base, font_size, window)
-            };
-            let fits = largest_fitting(last, |n| width_of(boundaries[n], false) <= width);
-            if fits == last
-                && measure_line(summary.clone(), spans.clone(), &base, font_size, window) <= width
-            {
-                return RichText::new(summary, spans).into_any_element();
-            }
-            if width_of(0, true) > width {
-                return StyledText::new("").into_any_element();
-            }
-            let end = boundaries[largest_fitting(fits, |n| width_of(boundaries[n], true) <= width)];
-            RichText::new(format!("{}…", &summary[..end]), cropped_styles(&spans, end))
-                .into_any_element()
-        })
-        .into_any_element();
+        return summary_line(summary, source_len, spans, font_size, line_height);
     }
 
     let (single_line, rich, matches) = single_line_excerpt(body, rich, matches);
@@ -62,7 +34,8 @@ pub fn record_line(
         .map(|range| (range, highlight_style(palette)))
         .collect();
     if marks.is_empty() {
-        return div().truncate().child(single_line).into_any_element();
+        let len = single_line.len();
+        return summary_line(single_line, len, vec![], font_size, line_height);
     }
     fitted_text(font_size, line_height, move |width, window| {
         if width <= 0. {
@@ -97,6 +70,63 @@ pub fn record_line(
         RichText::new(content, highlights).into_any_element()
     })
     .into_any_element()
+}
+
+fn summary_line(
+    summary: String,
+    source_len: usize,
+    spans: StyledRanges,
+    font_size: f32,
+    line_height: f32,
+) -> gpui::AnyElement {
+    fitted_text(font_size, line_height, move |width, window| {
+        let base = window.text_style();
+        let (text, end) = fit_summary(&summary, source_len, width, |content, end| {
+            measure_line(
+                content,
+                cropped_styles(&spans, end),
+                &base,
+                font_size,
+                window,
+            )
+        });
+        RichText::new(text, cropped_styles(&spans, end)).into_any_element()
+    })
+    .into_any_element()
+}
+
+fn fit_summary(
+    summary: &str,
+    source_len: usize,
+    width: f32,
+    measure: impl Fn(String, usize) -> f32,
+) -> (String, usize) {
+    // Only walk the visible prefix of very long clipboard entries.
+    let mut boundaries = vec![0];
+    let mut ends = summary[..source_len]
+        .grapheme_indices(true)
+        .map(|(i, g)| i + g.len());
+    let fits = largest_fitting(source_len, |n| {
+        while boundaries.len() <= n {
+            let Some(end) = ends.next() else { return false };
+            boundaries.push(end);
+        }
+        let end = boundaries[n];
+        measure(summary[..end].to_owned(), end) <= width
+    });
+    if boundaries[fits] == source_len
+        && (source_len == summary.len() || measure(summary.to_owned(), source_len) <= width)
+    {
+        return (summary.to_owned(), source_len);
+    }
+    if measure("…".into(), 0) > width {
+        return (String::new(), 0);
+    }
+    let end = boundaries[largest_fitting(fits, |n| {
+        let end = boundaries[n];
+        measure(format!("{}…", &summary[..end]), end) <= width
+    })];
+    (format!("{}…", &summary[..end]), end)
 }
 
 fn record_summary(body: &str, rich: &[StyledSpan]) -> (String, Range<usize>) {
@@ -920,6 +950,27 @@ fn highlight_style(palette: Palette) -> HighlightStyle {
 #[cfg(test)]
 mod rich_style_tests {
     use super::*;
+
+    #[test]
+    fn multiline_suffix_is_replaced_when_only_one_mark_fits() {
+        let (summary, source) = record_summary("首行\n后文", &[]);
+        let fitted = fit_summary(&summary, source.len(), 3., |s, _| s.chars().count() as f32);
+        assert_eq!(fitted, ("首行…".into(), "首行".len()));
+    }
+
+    #[test]
+    fn summary_reserves_ellipsis_width_without_splitting_graphemes() {
+        let text = "中👩‍💻abcd";
+        let fit = |width| {
+            fit_summary(text, text.len(), width, |s, _| {
+                s.graphemes(true).count() as f32
+            })
+        };
+        assert_eq!(fit(6.), (text.into(), text.len()));
+        assert_eq!(fit(3.), ("中👩‍💻…".into(), "中👩‍💻".len()));
+        assert_eq!(fit(1.), ("…".into(), 0));
+        assert_eq!(fit(0.), (String::new(), 0));
+    }
 
     #[test]
     fn crop_rebases_styles_and_search_highlight_preserves_weight() {

@@ -30,6 +30,19 @@ impl Panel {
             self.close_floating(cx);
         }
     }
+    pub(super) fn dismiss_inactive_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Check after activation events settle so clicking into the card keeps it open.
+        if self.floating.as_ref().is_some_and(|preview| {
+            !preview_has_focus(window.is_window_active(), || {
+                preview
+                    .window
+                    .update(cx, |_, card, _| card.is_window_active())
+                    .unwrap_or(false)
+            })
+        }) {
+            self.close_floating(cx);
+        }
+    }
     pub(super) fn poll_floating(&mut self, cx: &mut Context<Self>) {
         if self.floating.as_ref().is_some_and(|preview| {
             preview.lifetime.is_closed() || !self.visible_ids().contains(&preview.id)
@@ -168,6 +181,9 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if !window.is_window_active() {
+            return Ok(());
+        }
         let Some(index) = self.visible_ids().iter().position(|item| *item == id) else {
             return Ok(());
         };
@@ -275,5 +291,21 @@ impl Panel {
                 }
             });
         }));
+    }
+}
+
+fn preview_has_focus(panel_active: bool, card_active: impl FnOnce() -> bool) -> bool {
+    panel_active || card_active()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alt_tab_dismisses_preview_but_focus_transfer_to_card_keeps_it() {
+        assert!(preview_has_focus(true, || false));
+        assert!(preview_has_focus(false, || true));
+        assert!(!preview_has_focus(false, || false));
     }
 }

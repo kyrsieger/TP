@@ -572,6 +572,19 @@ impl Panel {
         let bounds_subscription = cx.observe_window_bounds(window, Self::bounds_changed);
         let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                if this.floating.is_none() {
+                    this.close_floating(cx);
+                } else {
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(30))
+                            .await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.dismiss_inactive_preview(window, cx);
+                        });
+                    })
+                    .detach();
+                }
                 this.group_space_pending = None;
                 this.cancel_group_press(cx);
             }
