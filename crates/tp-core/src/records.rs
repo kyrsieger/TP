@@ -6,6 +6,8 @@ use std::{
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InlineStyle {
+    /// Distinguishes adjacent HTML anchors even when their formatting matches.
+    pub link: Option<usize>,
     pub weight: Option<u16>,
     pub italic: Option<bool>,
     pub underline: bool,

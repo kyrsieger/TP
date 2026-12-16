@@ -68,6 +68,7 @@ fn load(show_panel: bool) -> Result<(Arc<Store>, Snapshot), String> {
         tp_core::migration::migrate_data_directory(&dir.with_file_name("com.tp.clipboard"), &dir)?;
     }
     let store = Arc::new(Store::open(dir)?);
+    tp_desktop::clipboard::migrate_link_titles(&store)?;
     let snapshot = if show_panel {
         store.snapshot()?
     } else {

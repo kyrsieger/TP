@@ -17,6 +17,15 @@ pub struct PaddingMap {
 }
 
 impl PaddingMap {
+    /// Like code padding, each reserved icon space occupies three UTF-8 bytes.
+    pub fn include_icons(&mut self, icons: Vec<usize>) {
+        if icons.is_empty() {
+            return;
+        }
+        self.positions.extend(icons);
+        self.positions.sort_unstable();
+    }
+
     pub fn source_index(&self, display: usize) -> usize {
         let count = self.positions.partition_point(|&index| index < display);
         if let Some(&last) = count.checked_sub(1).and_then(|i| self.positions.get(i)) {

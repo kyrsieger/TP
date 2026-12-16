@@ -245,7 +245,7 @@ fn measure_line(
     font_size: f32,
     window: &Window,
 ) -> f32 {
-    let (content, _, _, spans) = padded_text(content, spans, Padding::Inline);
+    let (content, _, _, spans, _) = padded_text(content, spans, Padding::Inline);
     let runs = styled_runs(content.len(), style, spans);
     window
         .text_system()
@@ -257,6 +257,7 @@ fn measure_line(
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct SpanStyle {
+    link: Option<(usize, gpui::Hsla)>,
     highlight: HighlightStyle,
     monospace: bool,
     code_background: Option<gpui::Hsla>,
@@ -264,13 +265,25 @@ pub struct SpanStyle {
 
 type StyledRanges = Vec<(Range<usize>, SpanStyle)>;
 
+pub(crate) struct InlineLinkIcon {
+    pub index: usize,
+    pub color: Option<gpui::Hsla>,
+}
+
 fn padded_text(
     text: String,
     spans: impl IntoIterator<Item = (Range<usize>, SpanStyle)>,
     mode: Padding,
-) -> (String, PaddingMap, Vec<CodeBackground>, StyledRanges) {
+) -> (
+    String,
+    PaddingMap,
+    Vec<CodeBackground>,
+    StyledRanges,
+    Vec<InlineLinkIcon>,
+) {
     let spans = spans.into_iter().collect::<Vec<_>>();
-    let (text, padding, backgrounds) = code_background::pad(
+    let (text, spans, mut icons) = decorate_links(text, spans);
+    let (text, mut padding, backgrounds) = code_background::pad(
         text,
         spans
             .iter()
@@ -286,7 +299,50 @@ fn padded_text(
                 .map(move |range| (range, style))
         })
         .collect();
-    (text, padding, backgrounds, spans)
+    for icon in &mut icons {
+        icon.index = padding
+            .display_range(icon.index..icon.index + ICON_SPACE.len())
+            .start;
+    }
+    padding.include_icons(icons.iter().map(|icon| icon.index).collect());
+    (text, padding, backgrounds, spans, icons)
+}
+
+// Reserve one em in the shaped text for the SVG painted alongside it.
+const ICON_SPACE: &str = "\u{2003}";
+
+// Reserve one icon slot per anchor, even when formatting or a search match splits its runs.
+fn decorate_links(
+    text: String,
+    spans: StyledRanges,
+) -> (String, StyledRanges, Vec<InlineLinkIcon>) {
+    if !spans.iter().any(|(_, style)| style.link.is_some()) {
+        return (text, spans, Vec::new());
+    }
+    let mut display = String::with_capacity(text.len());
+    let mut styled = Vec::with_capacity(spans.len());
+    let mut icons = Vec::new();
+    let mut offset = 0;
+    for (i, (range, style)) in spans.iter().enumerate() {
+        let shift = icons.len() * ICON_SPACE.len();
+        styled.push((range.start + shift..range.end + shift, *style));
+        if style.link.is_none()
+            || spans
+                .get(i + 1)
+                .is_some_and(|(next, s)| next.start == range.end && s.link == style.link)
+        {
+            continue;
+        }
+        display.push_str(&text[offset..range.end]);
+        offset = range.end;
+        icons.push(InlineLinkIcon {
+            index: display.len(),
+            color: style.link.map(|(_, color)| color),
+        });
+        display.push_str(ICON_SPACE);
+    }
+    display.push_str(&text[offset..]);
+    (display, styled, icons)
 }
 
 /// Resolves font runs during layout, when the parent text style is available.
@@ -296,6 +352,7 @@ pub struct RichText {
     spans: Vec<(Range<usize>, SpanStyle)>,
     padding: Rc<PaddingMap>,
     backgrounds: Vec<CodeBackground>,
+    link_icons: Vec<InlineLinkIcon>,
     paint_text: Option<SharedString>,
     paint_runs: Vec<TextRun>,
     mode: Padding,
@@ -318,7 +375,7 @@ impl RichText {
         spans: impl IntoIterator<Item = (Range<usize>, SpanStyle)>,
         mode: Padding,
     ) -> Self {
-        let (text, padding, backgrounds, spans) = padded_text(text, spans, mode);
+        let (text, padding, backgrounds, spans, link_icons) = padded_text(text, spans, mode);
         let text = SharedString::from(text);
         Self {
             len: text.len(),
@@ -329,6 +386,7 @@ impl RichText {
             spans,
             padding: Rc::new(padding),
             backgrounds,
+            link_icons,
             mode,
         }
     }
@@ -373,7 +431,7 @@ impl gpui::Element for RichText {
         let spans = std::mem::take(&mut self.spans);
         if !spans.is_empty() {
             let runs = styled_runs(self.len, &window.text_style(), spans);
-            if self.backgrounds.is_empty() && runs.len() <= 1 {
+            if self.backgrounds.is_empty() && self.link_icons.is_empty() && runs.len() <= 1 {
                 self.paint_text = None;
             }
             if self.paint_text.is_some() {
@@ -411,23 +469,24 @@ impl gpui::Element for RichText {
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
-        if let Some(text) = &self.paint_text {
-            if crate::rich_text_paint::paint(
+        let painted = self.paint_text.as_ref().is_some_and(|text| {
+            crate::rich_text_paint::paint(
                 &self.backgrounds,
+                &self.link_icons,
                 text.clone(),
                 &self.paint_runs,
                 &self.layout(),
                 self.mode,
                 window,
                 cx,
-            ) {
-                return;
-            }
+            )
+        });
+        if !painted {
+            self.text
+                .as_mut()
+                .unwrap()
+                .paint(id, inspector, bounds, layout, prepaint, window, cx);
         }
-        self.text
-            .as_mut()
-            .unwrap()
-            .paint(id, inspector, bounds, layout, prepaint, window, cx)
     }
 }
 
@@ -462,6 +521,7 @@ pub fn styled_runs(
 
 #[derive(Clone, Copy)]
 pub struct TextSurface {
+    link: gpui::Rgba,
     background: gpui::Rgba,
     preserve_source_colors: bool,
     inherited_ink: gpui::Rgba,
@@ -471,6 +531,7 @@ pub struct TextSurface {
 impl TextSurface {
     pub fn row(palette: Palette, selected: bool, inherited_ink: gpui::Rgba) -> Self {
         Self {
+            link: palette.link,
             background: if selected { palette.soft } else { palette.bg },
             preserve_source_colors: false,
             inherited_ink,
@@ -484,6 +545,7 @@ impl TextSurface {
 
     pub fn preview(palette: Palette) -> Self {
         Self {
+            link: palette.link,
             background: palette.control,
             preserve_source_colors: true,
             inherited_ink: palette.text,
@@ -530,6 +592,7 @@ pub fn merge_styles(
                 .then(|| base.background_color.take())
                 .flatten();
             let style = SpanStyle {
+                link: inline.link.map(|id| (id, surface.link.into())),
                 highlight: overlay.map_or(base, |mark| base.highlight(mark)),
                 monospace: inline.monospace,
                 code_background,
@@ -554,9 +617,18 @@ fn inline_style(style: InlineStyle, surface: TextSurface) -> HighlightStyle {
             })
         })
     });
-    let foreground = source_color(style.color).or_else(|| {
-        background.and_then(|bg| contrast_fallback(surface.inherited_ink, surface.primary_ink, bg))
-    });
+    let foreground = style
+        .link
+        .map(|_| {
+            background
+                .and_then(|bg| contrast_fallback(surface.link, surface.primary_ink, bg))
+                .unwrap_or(surface.link)
+        })
+        .or_else(|| source_color(style.color))
+        .or_else(|| {
+            background
+                .and_then(|bg| contrast_fallback(surface.inherited_ink, surface.primary_ink, bg))
+        });
     HighlightStyle {
         color: foreground.map(Into::into),
         background_color: background.map(Into::into),
@@ -970,6 +1042,48 @@ mod rich_style_tests {
         assert_eq!(fit(3.), ("中👩‍💻…".into(), "中👩‍💻".len()));
         assert_eq!(fit(1.), ("…".into(), 0));
         assert_eq!(fit(0.), (String::new(), 0));
+    }
+
+    #[test]
+    fn preview_link_keeps_contrast_on_matching_background() {
+        let mut surface = TextSurface::preview(Palette::for_id("indigo"));
+        surface.link = gpui::rgb(0x059669);
+        let style = inline_style(
+            InlineStyle {
+                link: Some(0),
+                background: Some(0x059669),
+                ..Default::default()
+            },
+            surface,
+        );
+        assert_ne!(style.color, style.background_color);
+    }
+
+    #[test]
+    fn link_marker_is_display_only_and_survives_split_runs() {
+        let palette = Palette::for_id("indigo");
+        let rich = [StyledSpan {
+            range: 0..4,
+            style: InlineStyle {
+                link: Some(0),
+                ..Default::default()
+            },
+        }];
+        let spans = merge_styles(
+            0..5,
+            &rich,
+            &[(0..1, highlight_style(palette))],
+            TextSurface::preview(palette),
+        );
+        let (text, map, _, runs, icons) = padded_text("A中!".into(), spans, Padding::Wrapped);
+        assert_eq!(text, format!("A中{ICON_SPACE}!"));
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].index, 4);
+        assert_eq!(icons[0].color, Some(palette.link.into()));
+        assert_eq!(runs[1].1.highlight.color, Some(palette.link.into()));
+        assert_eq!(map.source_index(7), 4);
+        assert_eq!(map.display_range(4..5), 7..8);
+        assert_eq!(map.source_index(text.len()), 5);
     }
 
     #[test]

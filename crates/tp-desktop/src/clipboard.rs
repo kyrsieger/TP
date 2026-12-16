@@ -31,6 +31,51 @@ fn text_kind(text: &str) -> &'static str {
     }
 }
 
+// Upgrade old title-only anchors in place so pins, groups and timestamps survive.
+pub fn migrate_link_titles(store: &Store) -> Result<()> {
+    let _guard = store.read_data()?;
+    let mut conn = store.db.lock().map_err(err)?;
+    let done: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key='link_titles_v1')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    if done {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(err)?;
+    let mut updates = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT id,body,clipboard_html FROM records WHERE kind IN ('text','color') AND clipboard_html IS NOT NULL").map_err(err)?;
+        let mut rows = stmt.query([]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let body: String = row.get(1).map_err(err)?;
+            let html: Vec<u8> = row.get(2).map_err(err)?;
+            if crate::rich_text::standalone_link(&body, &html) {
+                updates.push((
+                    row.get::<_, String>(0).map_err(err)?,
+                    hash("link", body.as_bytes()),
+                ));
+            }
+        }
+    }
+    for (id, digest) in updates {
+        tx.execute(
+            "UPDATE OR IGNORE records SET kind='link',digest=?1 WHERE id=?2",
+            params![digest, id],
+        )
+        .map_err(err)?;
+    }
+    tx.execute(
+        "INSERT INTO settings(key,value) VALUES('link_titles_v1','1')",
+        [],
+    )
+    .map_err(err)?;
+    tx.commit().map_err(err)
+}
+
 fn text_for_use(body: &str, remove_trailing_newlines: bool) -> &str {
     if remove_trailing_newlines {
         body.trim_end_matches(char::is_whitespace)
@@ -292,6 +337,18 @@ fn ingest_capture_locked(
         return Ok(());
     }
 
+    // Self-write suppression compares the clipboard's plain text. Classify
+    // the stored record afterwards so a rich link and plain title can coexist.
+    let (kind, digest) = if matches!(kind.as_str(), "text" | "color")
+        && rich
+            .html
+            .as_deref()
+            .is_some_and(|html| crate::rich_text::standalone_link(&body, html))
+    {
+        ("link".to_owned(), hash("link", body.as_bytes()))
+    } else {
+        (kind, digest)
+    };
     let config = settings(&*store.db.lock().map_err(err)?)?;
     event(
         "capture_settings",

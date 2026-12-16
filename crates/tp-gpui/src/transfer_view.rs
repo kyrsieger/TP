@@ -176,7 +176,12 @@ impl TransferView {
             let result = cx.background_executor().spawn(async move {
                 if let Some(preview) = preview {
                     let result = transfer::restore_backup(&store, &sessions, preview.token, keep_expired, preview.cleanup_count, preview.next_max_ordinary)?;
-                    if matches!(result, RestoreResult::Completed { .. }) { revision.fetch_add(1, Ordering::Release); }
+                    if matches!(result, RestoreResult::Completed { .. }) {
+                        if let Err(error) = tp_desktop::clipboard::migrate_link_titles(&store) {
+                            eprintln!("Failed to classify restored links: {error}");
+                        }
+                        revision.fetch_add(1, Ordering::Release);
+                    }
                     Ok(Some(result))
                 } else {
                     let name = format!("tp-export-{}.zip", transfer::filename_time(chrono::Local::now().fixed_offset()));

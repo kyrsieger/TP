@@ -19,6 +19,8 @@ impl AssetSource for Assets {
             "icons/plus.svg" => include_bytes!("../assets/icons/plus.svg"),
             "icons/minus.svg" => include_bytes!("../assets/icons/minus.svg"),
             "icons/square.svg" => include_bytes!("../assets/icons/square.svg"),
+            // Bundled unchanged from the GPUI Component asset pack.
+            "icons/external-link.svg" => include_bytes!("../assets/icons/external-link.svg"),
             "icons/link.svg" => include_bytes!("../assets/icons/link.svg"),
             "icons/file.svg" => include_bytes!("../assets/icons/file.svg"),
             "icons/image.svg" => include_bytes!("../assets/icons/image.svg"),

@@ -275,3 +275,50 @@ fn self_write_notifications_are_suppressed_but_a_new_identical_copy_is_captured(
     drop(store);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn standalone_link_reuses_migrated_pinned_record() {
+    check_link_migration("Example Title", "text");
+    check_link_migration("#123", "color");
+}
+
+fn check_link_migration(body: &str, original_kind: &str) {
+    use std::sync::Arc;
+    let store = Arc::new(crate::test_support::test_store());
+    let changed: crate::Changed = Arc::new(|| {});
+    let html = format!(r#"<a href="https://example.org/">{body}</a>"#).into_bytes();
+    store.db.lock().unwrap().execute(
+        "INSERT INTO records(id,digest,kind,body,used_at,pinned_at,clipboard_html) VALUES('old',?1,?4,?2,1,2,?3)",
+        params![hash(original_kind, body.as_bytes()), body, html, original_kind],
+    ).unwrap();
+    migrate_link_titles(&store).unwrap();
+    migrate_link_titles(&store).unwrap();
+    let old = store.snapshot().unwrap().records.remove(0);
+    assert_eq!(old.kind, "link");
+    assert_eq!(old.pinned_at, Some(2));
+    let capture = || {
+        Captured::Text(
+            body.into(),
+            RichText {
+                html: Some(html.clone()),
+                rtf: None,
+            },
+        )
+    };
+    ingest_capture(&store, &changed, capture(), None, false, |_, _| Ok(false)).unwrap();
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.records.len(), 1);
+    assert_eq!(snapshot.records[0].id, "old");
+    assert_eq!(snapshot.records[0].body, body);
+    assert!(crate::rich_text::styles(&store, &snapshot.records[0]).is_empty());
+    ingest_capture(
+        &store,
+        &changed,
+        Captured::Text(body.into(), RichText::default()),
+        None,
+        false,
+        |_, _| Ok(false),
+    )
+    .unwrap();
+    assert_eq!(store.snapshot().unwrap().records.len(), 2);
+}

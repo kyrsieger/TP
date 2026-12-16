@@ -29,10 +29,42 @@ pub fn styles<'a>(store: &crate::Store, record: &'a Record) -> &'a [StyledSpan] 
     })
 }
 
+// The record marker already identifies a standalone link. Only mixed text
+// needs inline link icons. Ignore surrounding clipboard whitespace.
+fn single_anchor(body: &str, spans: &[RichSpan]) -> bool {
+    let mut anchor = None;
+    let mut end = 0;
+    for span in spans {
+        if !body[end..span.range.start].trim().is_empty() {
+            return false;
+        }
+        end = span.range.end;
+        if body[span.range.clone()].trim().is_empty() {
+            continue;
+        }
+        let Some(link) = span.style.link else {
+            return false;
+        };
+        if *anchor.get_or_insert(link) != link {
+            return false;
+        }
+    }
+    anchor.is_some() && body[end..].trim().is_empty()
+}
+
+pub(crate) fn standalone_link(body: &str, html: &[u8]) -> bool {
+    html_styles(html, body).is_some_and(|styles| single_anchor(body, &styles.spans))
+}
+
 fn combined_styles(body: &str, html: Option<&[u8]>, rtf: Option<&[u8]>) -> Vec<StyledSpan> {
-    let html = html
+    let mut html = html
         .and_then(|html| html_styles(html, body))
         .unwrap_or_default();
+    if single_anchor(body, &html.spans) {
+        for span in &mut html.spans {
+            span.style.link = None;
+        }
+    }
     let rtf = rtf
         .and_then(|rtf| rtf_styles(rtf, body))
         .unwrap_or_default();
@@ -45,6 +77,7 @@ fn combined_styles(body: &str, html: Option<&[u8]>, rtf: Option<&[u8]>) -> Vec<S
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RichStyle {
+    link: Option<usize>,
     weight: Option<u16>,
     italic: Option<bool>,
     underline: Option<bool>,
@@ -82,6 +115,7 @@ impl RichStyle {
     // A declaration that clears a property still takes priority over an earlier format.
     fn over(self, fallback: Self) -> Self {
         Self {
+            link: self.link.or(fallback.link),
             weight: self.weight.or(fallback.weight),
             italic: self.italic.or(fallback.italic),
             underline: self.underline.or(fallback.underline),
@@ -94,6 +128,7 @@ impl RichStyle {
 
     fn display(self, page_background: Option<u32>) -> InlineStyle {
         InlineStyle {
+            link: self.link,
             weight: self.weight,
             italic: self.italic,
             underline: self.underline.unwrap_or(false),
@@ -287,7 +322,6 @@ impl HtmlTextStyle {
             }
             "b" | "strong" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => style.weight = Some(700),
             "i" | "em" | "cite" => style.italic = Some(true),
-            "a" if element.attr("href").is_some() => style.underline = Some(true),
             "u" | "ins" => style.underline = Some(true),
             "s" | "strike" | "del" => style.strike = Some(true),
             "mark" => style.background = InlineColor::Rgb(0xffff00),
@@ -534,6 +568,7 @@ fn align_html_document(
     let (start, end) = boundaries.unzip();
     let mut included = start.is_none();
     let mut complete = end.is_none();
+    let mut next_link = 0;
     let mut page_background = None;
     let mut stack = vec![(
         HtmlTextStyle::default(),
@@ -563,6 +598,14 @@ fn align_html_document(
             _ => {
                 if let Some(element) = ElementRef::wrap(node) {
                     let mut style = style.for_element(element);
+                    if element.value().name() == "a"
+                        && element
+                            .attr("href")
+                            .is_some_and(|href| !href.trim().is_empty())
+                    {
+                        style.inline.link = Some(next_link);
+                        next_link += 1;
+                    }
                     let is_body = element.id() == body.id();
                     if is_body {
                         // Paint the page beneath character formatting from either clipboard format.
@@ -608,6 +651,58 @@ fn align_html_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_anchor_uses_record_marker_without_implicit_underline() {
+        let html = b"Version:0.9\r\nStartHTML:0000000105\r\nEndHTML:0000000246\r\nStartFragment:0000000141\r\nEndFragment:0000000214\r\n<html>\r\n<body>\r\n<!--StartFragment--><a href=\"https://example.org/docs/one-two-3456777\">Example Link Title</a><!--EndFragment--></body></html>\0";
+        let body = "Example Link Title";
+        assert!(standalone_link(body, html));
+        assert!(combined_styles(body, Some(html), None).is_empty());
+    }
+
+    #[test]
+    fn standalone_link_ignores_highlighted_trailing_whitespace() {
+        let html = br#"<mark><a href="https://example.org">Title</a> </mark>"#;
+        assert!(standalone_link("Title ", html));
+        let styles = combined_styles("Title ", Some(html), None);
+        assert!(style_at(&styles, 5).background.is_some());
+        assert!(styles.iter().all(|span| span.style.link.is_none()));
+        assert!(!standalone_link(
+            "Title x",
+            br#"<mark><a href="x">Title</a> x</mark>"#
+        ));
+    }
+
+    #[test]
+    fn standalone_link_keeps_source_formatting_and_excludes_mixed_text() {
+        let html = br#"<a href="https://example.org"><u>A</u> <b>B</b></a>"#;
+        let body = "  A B\r\n";
+        assert!(standalone_link(body, html));
+        let styles = combined_styles(body, Some(html), None);
+        assert!(style_at(&styles, 2).underline);
+        assert_eq!(style_at(&styles, 4).weight, Some(700));
+        assert!(styles.iter().all(|span| span.style.link.is_none()));
+        assert!(!standalone_link("AB", br#"<a href="a">A</a>B"#));
+        assert!(!standalone_link(
+            "AB",
+            br#"<a href="a">A</a><a href="b">B</a>"#
+        ));
+    }
+
+    #[test]
+    fn anchors_keep_explicit_underlines() {
+        let html = br#"<a href="one">A <b>B</b></a><a href="two"><u>C</u></a><u>D</u>"#;
+        let parsed = combined_styles("A BCD", Some(html), None);
+        let styles = (0..5).map(|i| style_at(&parsed, i)).collect::<Vec<_>>();
+        assert_eq!(
+            styles.iter().map(|s| s.link).collect::<Vec<_>>(),
+            [Some(0), Some(0), Some(0), Some(1), None]
+        );
+        assert_eq!(
+            styles.iter().map(|s| s.underline).collect::<Vec<_>>(),
+            [false, false, false, true, true]
+        );
+    }
 
     fn html_display_styles(html: &[u8], body: &str) -> Vec<StyledSpan> {
         let html = html_styles(html, body).unwrap();
@@ -1469,6 +1564,7 @@ fn align_rtf(
         }
         let props = run.props;
         let style = RichStyle {
+            link: None,
             weight: props.bold.then_some(700),
             italic: props.italic.then_some(true),
             underline: props.underline.then_some(true),
@@ -2133,6 +2229,8 @@ impl<'a> Alignment<'a> {
                 } else {
                     RichStyle::default()
                 };
+                // A change in emphasis inside an anchor must not split the link.
+                gap.link = style.link.filter(|_| style.link == self.previous.link);
                 // An original-only separator can keep a background shared on both sides.
                 gap.background = whitespace_background.unwrap_or_else(|| {
                     if self.previous.background == style.background {

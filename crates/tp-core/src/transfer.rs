@@ -1001,7 +1001,7 @@ fn replace_data<T>(
         fs::rename(stage.join("assets"), &assets).map_err(err)?;
         moved_new = true;
         let tx = conn.transaction().map_err(err)?;
-        tx.execute_batch("DELETE FROM records; DELETE FROM groups; CREATE TABLE IF NOT EXISTS transfer_commits(id TEXT PRIMARY KEY);").map_err(err)?;
+        tx.execute_batch("DELETE FROM records; DELETE FROM groups; DELETE FROM settings WHERE key='link_titles_v1'; CREATE TABLE IF NOT EXISTS transfer_commits(id TEXT PRIMARY KEY);").map_err(err)?;
         for group in &prepared.manifest.groups {
             tx.execute(
                 "INSERT INTO groups(id,name,position) VALUES(?1,?2,?3)",

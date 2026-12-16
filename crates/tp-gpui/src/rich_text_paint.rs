@@ -1,12 +1,15 @@
 use crate::code_background::{self, CodeBackground, Padding};
+use crate::highlight::InlineLinkIcon;
 use gpui::{
     fill, point, px, size, App, Bounds, Pixels, ShapedGlyph, ShapedRun, SharedString, TextAlign,
     TextLayout, TextRun, Window, WrapBoundary, WrappedLineLayout,
 };
+use gpui_component::{IconName, IconNamed};
 
 /// Returns whether the regular StyledText paint pass has been handled here.
 pub fn paint(
     backgrounds: &[CodeBackground],
+    icons: &[InlineLinkIcon],
     text: SharedString,
     runs: &[TextRun],
     layout: &TextLayout,
@@ -21,6 +24,7 @@ pub fn paint(
     let bounds = layout.bounds();
     let line_height = layout.line_height();
     let mut painter = LinePainter {
+        icons,
         bounds,
         line_height,
         align: style.text_align,
@@ -29,7 +33,7 @@ pub fn paint(
         runs,
     };
     if first.len() == layout.len() {
-        return painter.line(&first, backgrounds, 0, bounds.top(), window);
+        return painter.line(&first, backgrounds, 0, bounds.top(), window, cx);
     }
 
     // TextLayout exposes one logical line at a time and scans from the beginning
@@ -53,7 +57,8 @@ pub fn paint(
         let bottom = y + line.size(line_height).height;
         let line_end = line_start + line.len();
         let count = backgrounds.partition_point(|background| background.range.start < line_end);
-        if bottom > mask.top() && !painter.line(line, &backgrounds[..count], line_start, y, window)
+        if bottom > mask.top()
+            && !painter.line(line, &backgrounds[..count], line_start, y, window, cx)
         {
             let origin = point(bounds.left(), y);
             if let Err(error) = line
@@ -73,6 +78,7 @@ pub fn paint(
 }
 
 struct LinePainter<'a> {
+    icons: &'a [InlineLinkIcon],
     bounds: Bounds<Pixels>,
     line_height: Pixels,
     align: TextAlign,
@@ -89,6 +95,7 @@ impl LinePainter<'_> {
         line_start: usize,
         y: Pixels,
         window: &mut Window,
+        cx: &App,
     ) -> bool {
         // GPUI's decoration iterator only advances. When the shaper gives us
         // descending byte indices, look up the source style independently for
@@ -100,7 +107,11 @@ impl LinePainter<'_> {
                 .flat_map(|run| &run.glyphs)
                 .map(|glyph| glyph.index)
                 .is_sorted();
-        if backgrounds.is_empty() && !use_visual_styles {
+        let icons = &self.icons[self.icons.partition_point(|icon| icon.index < line_start)
+            ..self
+                .icons
+                .partition_point(|icon| icon.index < line_start + line.len())];
+        if backgrounds.is_empty() && !use_visual_styles && icons.is_empty() {
             return false;
         }
         if use_visual_styles && self.run_ends.is_empty() {
@@ -171,6 +182,32 @@ impl LinePainter<'_> {
                         }
                     },
                 );
+            }
+            // Use the actual wrapped row and visual glyph order, including RTL runs.
+            if !icons.is_empty() {
+                let em = line.font_size();
+                let side = em * 0.85;
+                for (_, glyph) in glyphs.clone() {
+                    let Ok(i) =
+                        icons.binary_search_by_key(&(line_start + glyph.index), |icon| icon.index)
+                    else {
+                        continue;
+                    };
+                    let offset = point(
+                        glyph.position.x + (em - side) / 2.,
+                        (self.line_height - side) / 2.,
+                    );
+                    let color = icons[i].color.unwrap_or_else(|| window.text_style().color);
+                    if let Err(error) = window.paint_svg(
+                        Bounds::new(origin + offset, size(side, side)),
+                        IconName::ExternalLink.path(),
+                        gpui::TransformationMatrix::unit(),
+                        color,
+                        cx,
+                    ) {
+                        eprintln!("Failed to paint link icon: {error:#}");
+                    }
+                }
             }
             if use_visual_styles {
                 let glyphs = glyphs.map(|(run, glyph)| {
