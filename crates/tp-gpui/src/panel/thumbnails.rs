@@ -158,7 +158,8 @@ impl Panel {
             .as_ref()
             .is_some_and(|edit| edit.id == record.id);
         let has_paths = !record.files.is_empty();
-        let show_path = !editing && has_paths;
+        let single_image = record.kind == "image" && record.files.len() == 1;
+        let show_path = !editing && has_paths && !single_image;
         let show_excerpt = !editing
             && !has_paths
             && !self.session.search.is_empty()
