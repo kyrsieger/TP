@@ -102,7 +102,21 @@ pub fn record_list_text(record: &Record, search: &str, remove_trailing: bool) ->
     }
 }
 
-/// Return the file list summary and search matches within its original paths.
+fn list_name(path: &str) -> &str {
+    // A backslash is valid in a macOS filename. Imported paths may be Windows UNC.
+    let separators: &[char] = if path.starts_with('/') && !path.starts_with("//") {
+        &['/']
+    } else {
+        &['/', '\\']
+    };
+    let trimmed = path.trim_end_matches(separators);
+    if trimmed.is_empty() || (trimmed.len() == 2 && trimmed.ends_with(':') && trimmed != path) {
+        return path;
+    }
+    trimmed.rsplit(separators).next().unwrap_or(trimmed)
+}
+
+/// Only visible names contribute highlight offsets, even for directory searches.
 pub fn file_list_text(files: &[FileItem], search: &str) -> (String, Vec<Range<usize>>) {
     let mut text = match files {
         [file] if file.original.is_empty() => crate::i18n::choose("文件", "File").into(),
@@ -116,9 +130,10 @@ pub fn file_list_text(files: &[FileItem], search: &str) -> (String, Vec<Range<us
             text.push_str(separator);
         }
         let offset = text.len();
-        text.push_str(&file.original);
+        let name = list_name(&file.original);
+        text.push_str(name);
         matches.extend(
-            crate::search_highlight::ranges(&file.original, search)
+            crate::search_highlight::ranges(name, search)
                 .into_iter()
                 .map(|range| offset + range.start..offset + range.end),
         );
@@ -225,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn list_text_retains_first_line_rules_and_always_shows_full_paths() {
+    fn list_text_retains_first_line_rules_and_shows_only_names() {
         assert_eq!(first_line_text("  first\r\nsecond"), "  first ...");
         assert_eq!(first_line_text("first\r\n \n"), "first");
         assert_eq!(first_line_text("\nsecond"), "...");
@@ -237,7 +252,20 @@ mod tests {
         });
         item.title = "项目".into();
         for query in ["", "PROJECTS", "项目"] {
-            assert_eq!(record_list_text(&item, query, true), item.files[0].original);
+            assert_eq!(record_list_text(&item, query, true), "计划.pdf");
+        }
+        assert!(file_list_text(&item.files, "PROJECTS").1.is_empty());
+        item.files.push(FileItem {
+            original: "/Users/me/计划资料/".into(),
+            stored: None,
+            is_directory: true,
+        });
+        let (text, hits) = file_list_text(&item.files, "计划");
+        assert!(text.starts_with('2') && text.ends_with("计划资料"));
+        assert!(!text.contains(['/', '\\']));
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            assert_eq!(&text[hit], "计划");
         }
     }
 }

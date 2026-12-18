@@ -689,20 +689,6 @@ pub fn path(
 ) -> impl gpui::IntoElement {
     let (body, mut matches) = tp_core::browse::file_list_text(files, query);
     let body = single_line_path(body, &mut matches);
-    // A backslash can be part of a POSIX filename. Two leading slashes
-    // can introduce a Windows UNC path.
-    let separators: &[char] = if files
-        .last()
-        .is_some_and(|file| file.original.starts_with('/') && !file.original.starts_with("//"))
-    {
-        &['/']
-    } else {
-        &['/', '\\']
-    };
-    let tail_start = body
-        .trim_end_matches(separators)
-        .rfind(separators)
-        .map_or(0, |index| index + 1);
     fitted_text(font_size, line_height, move |width, window| {
         if width <= 0. {
             return StyledText::new(String::new()).into_any_element();
@@ -731,7 +717,7 @@ pub fn path(
                 .and_then(|lines| lines.first().map(|line| f32::from(line.width())))
                 .unwrap_or(f32::INFINITY)
         };
-        let ordinary = fit_path(&body, &boundaries, tail_start, width, &measure);
+        let ordinary = fit_path(&body, &boundaries, width, &measure);
         let fitted = if matches.is_empty() || ordinary.contains_hit(&matches) {
             ordinary
         } else {
@@ -911,7 +897,6 @@ fn fit_path_hit(
 fn fit_path(
     path: &str,
     boundaries: &[usize],
-    tail_start: usize,
     width: f32,
     measure: &dyn Fn(&FittedPath) -> f32,
 ) -> FittedPath {
@@ -925,25 +910,8 @@ fn fit_path(
         return FittedPath::single("", 0..0, 0);
     }
 
-    // Give the final component first claim on the row. Use at most a quarter
-    // of the space for the start, then fill the rest with the end of the path.
-    let tail_ends = &boundaries[boundaries.partition_point(|&offset| offset <= tail_start)..];
-    let tail = |end| {
-        FittedPath::single(
-            format!("…{}", &path[tail_start..end]),
-            tail_start..end,
-            '…'.len_utf8(),
-        )
-    };
-    let tail_fits = largest_fitting(tail_ends.len(), |count| {
-        measure(&tail(tail_ends[count - 1])) <= width
-    }) == tail_ends.len();
-    let prefix_budget = if tail_fits {
-        let tail_width = measure(&tail(path.len()));
-        (width - tail_width).max(0.).min(width / 4.)
-    } else {
-        0.
-    };
+    // Split the remaining space between the beginning and the extension.
+    let prefix_budget = (width - measure(&ellipsis)) / 2.;
     let prefix_count = largest_fitting(last - 1, |end| measure(&prefix(end)) <= prefix_budget);
     let prefix_end = boundaries[prefix_count];
     let prefix = &path[..prefix_end];
@@ -966,6 +934,16 @@ fn fit_path(
     } else {
         ellipsis
     }
+}
+
+#[test]
+fn long_filename_keeps_both_ends() {
+    let name = "abcdefghijk.pdf";
+    let boundaries: Vec<_> = (0..=name.len()).collect();
+    let fitted = fit_path(name, &boundaries, 9., &|value| {
+        value.text.chars().count() as f32
+    });
+    assert_eq!(fitted.text.to_string(), "abcd….pdf");
 }
 
 /// Fit text after flex layout determines the available width.
