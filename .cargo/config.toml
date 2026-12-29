@@ -1,0 +1,9 @@
+[build]
+rustc-wrapper = "sccache"
+
+[env]
+# Share cache entries across TP worktrees, but keep embedded manifest paths distinct.
+SCCACHE_BASEDIRS = { value = ".", relative = true }
+SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS = "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH"
+# Let Cargo handle incremental builds, including hot reload.
+SCCACHE_ALLOW_INCREMENTAL = "1"

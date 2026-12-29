@@ -6,7 +6,7 @@
 
 工具与测试按职责分开：`scripts/` 存放开发、构建和发布工具；`tests/scripts/` 存放这些工具的 Python 测试；`tests/packaging/windows/` 存放需要真实 Windows 构建产物的 PowerShell 测试。Rust 测试保留在对应的 `crates/` 模块中。
 
-完整本地检查还需要 Python 3.11 或更新版本，用于安装包组装测试、翻译核对和许可证审计测试。
+首次构建请按[开发环境说明](README.md#开发环境)准备 Rust 和 sccache。完整本地检查还需要 Python 3.11 或更新版本，用于安装包组装测试、翻译核对和许可证审计测试。
 
 项目使用 GPUI、Rust 和 SQLite。修改共享 Rust 代码或原生界面时，在项目根目录执行：
 
@@ -30,6 +30,20 @@ cargo build -p tp-gpui --locked
 更新原生依赖后，可运行 `python scripts/audit-gpui-licenses.py`。脚本使用本地缓存和锁文件，核对 Windows x64、macOS ARM64/x64 的普通及构建依赖，生成 `target/gpui-license-audit.json` 和包含原始许可证文本的同名 ZIP。报告列出当前依赖版本、许可证文本校验值及缺项；它是审核资料，不能替代完整发行声明，也不包含字体、图标等非 Cargo 资源的授权核对。本地缓存不全时 Cargo 会报错，需要先准备依赖。
 
 若改动涉及系统剪贴板、文件、权限、快捷键或安装包，请说明实际验证的系统和未验证部分。三个默认忽略的 Rust 测试会操作真实系统剪贴板，不要随意启用。
+
+## 编译缓存与临时停用
+
+从仓库根目录或子目录运行 Cargo 时，[项目配置](.cargo/config.toml) 默认启用 sccache。构建、检查和打包脚本也会使用这份配置。无需全局设置 `RUSTC_WRAPPER`。首次编译会写入缓存，切换工作树后可复用未变化的依赖。用 `sccache --show-stats` 查看本机服务的累计命中数、缓存位置和大小。
+
+各工作树保留独立的 Cargo 输出目录。sccache 在计算缓存键时去掉当前工作树的根路径，对显式读取清单路径的 Rust 代码则保留原值。增量编译仍交给 Cargo，生成最终可执行文件时仍需链接。具体效果见 [Windows 实测记录](docs/benchmarks/2026-12-29-windows-sccache.md)。
+
+若 `PATH` 中没有 sccache，Cargo 默认会提示无法执行 `sccache`。排查问题或暂时不用缓存时，可为单次 Cargo 命令清空包装器配置，例如运行以下命令。
+
+```sh
+cargo --config "build.rustc-wrapper=''" check --workspace --locked
+```
+
+若已在环境中配置 `RUSTC_WRAPPER`，该变量优先。要让脚本内的 Cargo 也跳过包装器，可在启动脚本的进程环境中将 `RUSTC_WRAPPER` 设为空字符串。
 
 ## 开发版界面热更新
 

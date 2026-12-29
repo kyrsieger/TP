@@ -2,7 +2,9 @@
 
 ## 本地检查与主分支 CI
 
-开发时按改动运行相关测试。完整本地检查入口为 `python scripts/check.py`，要求 Python 3.11+、Rust 及目标平台的原生编译工具；无需 Node.js。检查包括 Rust 格式、翻译、安装器身份、Python 工具测试及 Rust 编译/测试/构建，失败即停止。
+开发时按改动运行相关测试。完整本地检查入口为 `python scripts/check.py`，要求 Python 3.11+、Rust、[sccache](../CONTRIBUTING.md#编译缓存与临时停用) 及目标平台的原生编译工具。检查包括 Rust 格式、翻译、安装器身份、Python 工具测试及 Rust 编译、测试和构建，失败即停止。
+
+Windows 和 macOS 的 `Checks` 作业及 Windows 的 `Release` 打包作业会在恢复 Rust 构建缓存前安装 sccache 0.23.0。sccache 使用运行器本地磁盘，跨作业继续由现有的 `rust-cache` 步骤复用 Cargo 构建结果。
 
 `Checks` 工作流（`.github/workflows/ci.yml`）在推送到 `main` 时运行，并保留手动触发入口。Windows 和 macOS 作业执行原生检查、构建和静态打包验证，并保存未签名待验收产物；不会启动程序或执行安装。macOS 作业配置不代表已在 Mac 上通过验证。不同提交不互相取消；同一事件和提交的重复检查会取消旧运行。
 

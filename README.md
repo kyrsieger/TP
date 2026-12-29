@@ -28,7 +28,10 @@
 
 ## 开发环境
 
-开发需要 Git、Rust stable 和 Python 3.11+（脚本仅使用标准库），无需 Node.js/npm。Rust 依赖以根目录 `Cargo.lock` 为准。
+开发需要 Git、Rust stable、sccache 和 Python 3.11+。脚本仅使用 Python 标准库，无需 Node.js/npm。Rust 依赖以根目录 `Cargo.lock` 为准。
+
+TP 默认使用 sccache 在本机的不同工作树之间复用编译结果。首次构建前，从 [sccache 0.23.0 发布页](https://github.com/mozilla/sccache/releases/tag/v0.23.0) 下载对应平台和架构的压缩包，将解压出的 `sccache.exe`（Windows）或 `sccache`（macOS）放到 `PATH` 中的目录，运行 `sccache --version` 确认。也可在 TP 仓库外运行 `cargo install --locked --version 0.23.0 sccache`。详见[编译缓存与临时停用](CONTRIBUTING.md#编译缓存与临时停用)。
+
 ### Windows 11
 
 安装以下工具：
