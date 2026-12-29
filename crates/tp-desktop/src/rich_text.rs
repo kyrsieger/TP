@@ -68,10 +68,15 @@ fn combined_styles(body: &str, html: Option<&[u8]>, rtf: Option<&[u8]>) -> Vec<S
     let rtf = rtf
         .and_then(|rtf| rtf_styles(rtf, body))
         .unwrap_or_default();
+    // Filter each representation independently so a web page's fill cannot
+    // hide a highlight supplied by the other clipboard format.
     merge_styles(
         body.len(),
-        html.page_background,
-        [rtf, html.spans, markdown_code_styles(body)],
+        [
+            local_highlights(body, rtf),
+            local_highlights(body, html),
+            markdown_code_styles(body),
+        ],
     )
 }
 
@@ -83,19 +88,28 @@ struct RichStyle {
     underline: Option<bool>,
     strike: Option<bool>,
     monospace: Option<bool>,
-    color: InlineColor,
-    background: InlineColor,
+    background: Background,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum InlineColor {
+enum Background {
     #[default]
     Unspecified,
     Clear,
-    Rgb(u32),
+    /// The visible fill and the outermost inline fill behind it. A different
+    /// color inside a full-width wrapper can still be local emphasis.
+    Inline {
+        rgb: u32,
+        base: u32,
+    },
+    Highlight(u32),
 }
 
-impl InlineColor {
+impl Background {
+    fn inline(rgb: u32) -> Self {
+        Self::Inline { rgb, base: rgb }
+    }
+
     fn or(self, fallback: Self) -> Self {
         match self {
             Self::Unspecified => fallback,
@@ -105,7 +119,7 @@ impl InlineColor {
 
     fn rgb(self) -> Option<u32> {
         match self {
-            Self::Rgb(rgb) => Some(rgb),
+            Self::Inline { rgb, .. } | Self::Highlight(rgb) => Some(rgb),
             _ => None,
         }
     }
@@ -121,12 +135,11 @@ impl RichStyle {
             underline: self.underline.or(fallback.underline),
             strike: self.strike.or(fallback.strike),
             monospace: self.monospace.or(fallback.monospace),
-            color: self.color.or(fallback.color),
             background: self.background.or(fallback.background),
         }
     }
 
-    fn display(self, page_background: Option<u32>) -> InlineStyle {
+    fn display(self) -> InlineStyle {
         InlineStyle {
             link: self.link,
             weight: self.weight,
@@ -134,8 +147,7 @@ impl RichStyle {
             underline: self.underline.unwrap_or(false),
             strike: self.strike.unwrap_or(false),
             monospace: self.monospace.unwrap_or(false),
-            color: self.color.rgb(),
-            background: self.background.rgb().or(page_background),
+            background: self.background.rgb(),
         }
     }
 }
@@ -145,11 +157,106 @@ struct RichSpan {
     style: RichStyle,
 }
 
-fn merge_styles<const N: usize>(
-    len: usize,
-    page_background: Option<u32>,
-    layers: [Vec<RichSpan>; N],
-) -> Vec<StyledSpan> {
+#[derive(Default)]
+struct AlignedStyles {
+    spans: Vec<RichSpan>,
+    fill_boundaries: Vec<usize>,
+}
+
+fn push_span(spans: &mut Vec<RichSpan>, range: std::ops::Range<usize>, style: RichStyle) {
+    if style == RichStyle::default() || range.is_empty() {
+        return;
+    }
+    match spans.last_mut() {
+        Some(span) if span.range.end == range.start && span.style == style => {
+            span.range.end = range.end;
+        }
+        _ => spans.push(RichSpan { range, style }),
+    }
+}
+
+// Browsers can also put the page color on every inline run. A uniform fill
+// across a paragraph or table cell is not emphasis, even when interrupted by
+// changes of typeface or by an explicit <mark> / RTF highlighter.
+fn local_highlights(body: &str, aligned: AlignedStyles) -> Vec<RichSpan> {
+    let AlignedStyles {
+        spans,
+        fill_boundaries,
+    } = aligned;
+    if !spans
+        .iter()
+        .any(|s| matches!(s.style.background, Background::Inline { .. }))
+    {
+        return spans;
+    }
+    let mut result = Vec::with_capacity(spans.len());
+    let mut remaining = spans.as_slice();
+    let mut offset = 0;
+    let rows = fill_boundaries
+        .into_iter()
+        .chain([body.len()])
+        .flat_map(|end| {
+            let section = &body[offset..end];
+            offset = end;
+            section.split_inclusive(['\r', '\n'])
+        });
+    let mut start = 0;
+    for line in rows {
+        if remaining.is_empty() {
+            break;
+        }
+        let end = start + line.len();
+        let count = remaining.partition_point(|s| s.range.start < end);
+        let row = &remaining[..count];
+        let clip = |span: &RichSpan| span.range.start.max(start)..span.range.end.min(end);
+        let mut cursor = start;
+        let mut base_fill = None;
+        let mut visible_fill = None;
+        let mut uniform_base = true;
+        let mut uniform_visible = true;
+        let covered = row.iter().all(|span| {
+            let range = clip(span);
+            let gap = &body[cursor..range.start];
+            cursor = range.end;
+            if !gap.trim().is_empty() {
+                return false;
+            }
+            if body[range].trim().is_empty() {
+                return true;
+            }
+            match span.style.background {
+                Background::Highlight(_) => true,
+                Background::Inline { rgb, base } => {
+                    uniform_visible &= *visible_fill.get_or_insert(rgb) == rgb;
+                    uniform_base &= *base_fill.get_or_insert(base) == base;
+                    uniform_visible || uniform_base
+                }
+                _ => false,
+            }
+        }) && body[cursor..end].trim().is_empty();
+        let fill = if uniform_visible {
+            visible_fill
+        } else {
+            base_fill
+        };
+        for span in row {
+            let mut style = span.style;
+            // A whitespace-only slice (including the LF in CRLF) has no ink
+            // from which to infer a fill. Don't leave a stripe on the separator.
+            if covered
+                && matches!(style.background, Background::Inline { rgb, .. } if fill.is_none_or(|color| color == rgb))
+            {
+                style.background = Background::Unspecified;
+            }
+            push_span(&mut result, clip(span), style);
+        }
+        remaining = &remaining[row.partition_point(|s| s.range.end <= end)..];
+        start = end;
+    }
+    result
+}
+
+fn merge_styles<const N: usize>(len: usize, layers: [Vec<RichSpan>; N]) -> Vec<StyledSpan> {
     let mut layers = layers.map(|spans| spans.into_iter().peekable());
     let mut merged: Vec<StyledSpan> = Vec::new();
     let mut offset = 0;
@@ -169,7 +276,7 @@ fn merge_styles<const N: usize>(
                 }
             }
         }
-        let style = style.display(page_background);
+        let style = style.display();
         if style != InlineStyle::default() {
             match merged.last_mut() {
                 Some(span) if span.range.end == offset && span.style == style => {
@@ -279,8 +386,7 @@ enum CssProperty {
     Weight,
     Italic,
     Decoration,
-    Color,
-    Background,
+    Fill,
     Family,
     Display,
     Visibility,
@@ -289,6 +395,9 @@ enum CssProperty {
 #[derive(Copy, Clone, Default)]
 struct HtmlTextStyle {
     inline: RichStyle,
+    block_fill: Option<u32>,
+    block: bool,
+    table_cell: bool,
     display_suppressed: bool,
     visibility_hidden: bool,
 }
@@ -311,30 +420,71 @@ impl HtmlTextStyle {
             "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
         ) {
             if let Some(rgb) = element.attr("bgcolor").and_then(legacy_html_color) {
-                style.background = InlineColor::Rgb(rgb);
+                style.background = Background::inline(rgb);
             }
         }
         match name {
-            "body" => {
-                if let Some(rgb) = element.attr("text").and_then(legacy_html_color) {
-                    style.color = InlineColor::Rgb(rgb);
-                }
-            }
             "b" | "strong" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => style.weight = Some(700),
             "i" | "em" | "cite" => style.italic = Some(true),
             "u" | "ins" => style.underline = Some(true),
             "s" | "strike" | "del" => style.strike = Some(true),
-            "mark" => style.background = InlineColor::Rgb(0xffff00),
+            "mark" => style.background = Background::Highlight(0xffff00),
             "code" | "pre" | "kbd" | "samp" | "tt" => style.monospace = Some(true),
-            "font" => {
-                if let Some(rgb) = element.attr("color").and_then(legacy_html_color) {
-                    style.color = InlineColor::Rgb(rgb);
-                }
-            }
             _ => {}
         }
+        current.table_cell = matches!(name, "th" | "td");
+        current.block = matches!(
+            name,
+            "html"
+                | "body"
+                | "main"
+                | "section"
+                | "article"
+                | "header"
+                | "footer"
+                | "aside"
+                | "nav"
+                | "div"
+                | "p"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "blockquote"
+                | "pre"
+                | "ul"
+                | "ol"
+                | "li"
+                | "dl"
+                | "dt"
+                | "dd"
+                | "figure"
+                | "figcaption"
+                | "table"
+                | "caption"
+                | "thead"
+                | "tbody"
+                | "tfoot"
+                | "tr"
+        ) || current.table_cell;
         if let Some(inline) = element.attr("style") {
             current.apply_css(inline, self);
+        }
+        // Remember container colors only to recognize the same fill repeated
+        // on descendants. They must never become character highlights.
+        if let Background::Inline { rgb, .. } = current.inline.background {
+            if name == "mark" || matches!(self.inline.background, Background::Highlight(_)) {
+                current.inline.background = Background::Highlight(rgb);
+            } else if current.block || current.block_fill == Some(rgb) {
+                current.block_fill = Some(rgb);
+                current.inline.background = Background::Unspecified;
+            } else if let Background::Inline { base, .. } = self.inline.background {
+                current.inline.background = Background::Inline { rgb, base };
+            }
+        } else if current.block && current.inline.background == Background::Clear {
+            current.inline.background = Background::Unspecified;
         }
         // An ancestor's decoration continues across descendant text, even when
         // a descendant's declaration disables its own decoration.
@@ -354,6 +504,8 @@ impl HtmlTextStyle {
         use cssparser::{parse_important, Delimiter, ParseError, Parser, ParserInput, Token};
 
         let default_display_suppressed = self.display_suppressed;
+        let default_block = self.block;
+        let default_table_cell = self.table_cell;
         let mut priorities = [false; CssProperty::Visibility as usize + 1];
         let mut input = ParserInput::new(declarations);
         let mut parser = Parser::new(&mut input);
@@ -363,8 +515,7 @@ impl HtmlTextStyle {
                     "font-weight" => CssProperty::Weight,
                     "font-style" => CssProperty::Italic,
                     "text-decoration" | "text-decoration-line" => CssProperty::Decoration,
-                    "color" => CssProperty::Color,
-                    "background-color" | "background" => CssProperty::Background,
+                    "background-color" | "background" => CssProperty::Fill,
                     "font-family" => CssProperty::Family,
                     "display" => CssProperty::Display,
                     "visibility" => CssProperty::Visibility,
@@ -451,21 +602,8 @@ impl HtmlTextStyle {
                     self.inline.underline = Some(names().any(|name| name == "underline"));
                     self.inline.strike = Some(names().any(|name| name == "line-through"));
                 }
-                Color => {
-                    self.inline.color = match value.as_str() {
-                        "initial" => InlineColor::Clear,
-                        "inherit" | "unset" | "currentcolor" => parent.inline.color,
-                        _ => {
-                            let Some(rgba) = css_rgba(&value).filter(|rgba| rgba.alpha == 1.)
-                            else {
-                                continue;
-                            };
-                            InlineColor::Rgb(packed_rgb(rgba.red, rgba.green, rgba.blue))
-                        }
-                    };
-                }
-                Background => {
-                    let underlying = parent.inline.background.or(InlineColor::Clear);
+                Fill => {
+                    let underlying = parent.inline.background.or(Background::Clear);
                     self.inline.background = match value.as_str() {
                         "transparent" | "none" | "initial" | "inherit" | "unset" => underlying,
                         _ => {
@@ -474,7 +612,9 @@ impl HtmlTextStyle {
                             };
                             match rgba.alpha {
                                 0. => underlying,
-                                1. => InlineColor::Rgb(packed_rgb(rgba.red, rgba.green, rgba.blue)),
+                                1. => {
+                                    Background::inline(packed_rgb(rgba.red, rgba.green, rgba.blue))
+                                }
                                 _ => continue,
                             }
                         }
@@ -489,15 +629,27 @@ impl HtmlTextStyle {
                 Display => match value.as_str() {
                     "none" => self.display_suppressed = true,
                     "revert" | "revert-layer" => {
-                        self.display_suppressed = default_display_suppressed
+                        self.display_suppressed = default_display_suppressed;
+                        self.block = default_block;
+                        self.table_cell = default_table_cell;
+                    }
+                    "inherit" => {
+                        self.display_suppressed = parent.display_suppressed;
+                        self.block = parent.block;
+                        self.table_cell = parent.table_cell;
                     }
                     "inline" | "block" | "inline-block" | "flow-root" | "list-item"
                     | "contents" | "flex" | "inline-flex" | "grid" | "inline-grid" | "table"
                     | "inline-table" | "table-row" | "table-cell" | "table-caption"
                     | "table-column" | "table-column-group" | "table-row-group"
                     | "table-header-group" | "table-footer-group" | "ruby" | "ruby-base"
-                    | "ruby-text" | "initial" | "inherit" | "unset" => {
-                        self.display_suppressed = false
+                    | "ruby-text" | "initial" | "unset" => {
+                        self.display_suppressed = false;
+                        self.table_cell = value == "table-cell";
+                        self.block = matches!(
+                            value.as_str(),
+                            "block" | "flow-root" | "list-item" | "flex" | "grid"
+                        ) || value.starts_with("table");
                     }
                     _ => continue,
                 },
@@ -515,13 +667,7 @@ impl HtmlTextStyle {
     }
 }
 
-#[derive(Default)]
-struct HtmlStyles {
-    page_background: Option<u32>,
-    spans: Vec<RichSpan>,
-}
-
-fn html_styles(bytes: &[u8], original: &str) -> Option<HtmlStyles> {
+fn html_styles(bytes: &[u8], original: &str) -> Option<AlignedStyles> {
     let source = std::str::from_utf8(bytes).ok()?.trim_end_matches('\0');
     let source = if source.starts_with("Version:") {
         use crate::clipboard_text::{windows_html_display_context, windows_html_fragment};
@@ -546,7 +692,7 @@ fn html_document_styles(
     document: &Html,
     original: &str,
     boundaries: Option<(&str, &str)>,
-) -> Option<HtmlStyles> {
+) -> Option<AlignedStyles> {
     align_html_document(document, boundaries, TextAlignment::strict(original)).or_else(|| {
         align_html_document(
             document,
@@ -560,7 +706,7 @@ fn align_html_document(
     document: &Html,
     boundaries: Option<(&str, &str)>,
     mut aligned: TextAlignment<'_>,
-) -> Option<HtmlStyles> {
+) -> Option<AlignedStyles> {
     let body = document
         .root_element()
         .child_elements()
@@ -569,7 +715,6 @@ fn align_html_document(
     let mut included = start.is_none();
     let mut complete = end.is_none();
     let mut next_link = 0;
-    let mut page_background = None;
     let mut stack = vec![(
         HtmlTextStyle::default(),
         false,
@@ -598,6 +743,9 @@ fn align_html_document(
             _ => {
                 if let Some(element) = ElementRef::wrap(node) {
                     let mut style = style.for_element(element);
+                    if included && in_body && style.table_cell && !style.display_suppressed {
+                        aligned.cell_boundary();
+                    }
                     if element.value().name() == "a"
                         && element
                             .attr("href")
@@ -607,10 +755,6 @@ fn align_html_document(
                         next_link += 1;
                     }
                     let is_body = element.id() == body.id();
-                    if is_body {
-                        // Paint the page beneath character formatting from either clipboard format.
-                        page_background = std::mem::take(&mut style.inline.background).rgb();
-                    }
                     let mut list_item = None;
                     if aligned.allows_list_markers()
                         && included
@@ -642,10 +786,7 @@ fn align_html_document(
     for (_, _, _, list_item) in stack.into_iter().rev() {
         aligned.end_list_item(list_item);
     }
-    Some(HtmlStyles {
-        page_background,
-        spans: aligned.finish()?,
-    })
+    aligned.finish()
 }
 
 #[cfg(test)]
@@ -705,8 +846,8 @@ mod tests {
     }
 
     fn html_display_styles(html: &[u8], body: &str) -> Vec<StyledSpan> {
-        let html = html_styles(html, body).unwrap();
-        merge_styles(body.len(), html.page_background, [html.spans])
+        let spans = html_styles(html, body).unwrap();
+        merge_styles(body.len(), [local_highlights(body, spans)])
     }
 
     fn style_at(spans: &[StyledSpan], offset: usize) -> InlineStyle {
@@ -718,40 +859,158 @@ mod tests {
     }
 
     #[test]
-    fn preview_keeps_opaque_rgba_ink_and_background() {
+    fn web_headings_and_paragraphs_use_theme_colors_even_with_repeated_inline_fills() {
+        let body = "标题\r\n这是一段正文。";
+        let html = r#"<h2 style="color:rgb(26,54,93);background-color:rgb(254,253,251)">标题</h2>
+            <p style="color:rgb(100,116,139);background-color:rgb(254,253,251)">这是一段正文。</p>"#;
+        let spans = combined_styles(body, Some(html.as_bytes()), None);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].range, 0.."标题".len());
+        assert_eq!(
+            spans[0].style,
+            InlineStyle {
+                weight: Some(700),
+                ..Default::default()
+            }
+        );
+
+        let dark = "<span style='background:#222;color:white'>标题</span>\
+            <span style='background:#333'>这是一段</span><span style='background:#333'>正文。</span>";
+        assert!(html_display_styles(dark.as_bytes(), body).is_empty());
+        let single = b"<span style='color:white;background:black'>all</span>";
+        assert!(html_display_styles(single, " all \r\n").is_empty());
+    }
+
+    #[test]
+    fn preview_keeps_opaque_local_backgrounds_without_source_ink() {
         for white in ["rgba(255,255,255,1)", "rgb(255 255 255 / 100%)"] {
-            let html = format!("<span style='color:#323a45;background:{white}'>sample</span>");
-            let spans = html_display_styles(html.as_bytes(), "sample");
-            assert_eq!(spans[0].range, 0..6);
-            assert_eq!(spans[0].style.color, Some(0x323a45));
+            let html = format!("a <span style='color:#323a45;background:{white}'>sample</span>");
+            let spans = html_display_styles(html.as_bytes(), "a sample");
+            assert_eq!(spans[0].range, 2..8);
             assert_eq!(spans[0].style.background, Some(0xffffff));
         }
-        let html = b"<span style='background:rgba(255,255,255,0.5)'>sample</span>";
+        for html in [
+            "a <span style='background:rgba(255,255,255,0.5)'>sample</span>",
+            "<div style='background:lime'>a <span style='background:blue;background:rgba(0,0,0,0)'>sample</span></div>",
+            "<p style='background:#abc'>a <span style='background:#abc'>sample</span></p>",
+            "a <span style='display:block;background:#abc'>sample</span>",
+        ] {
+            assert!(html_display_styles(html.as_bytes(), "a sample").is_empty(), "{html}");
+        }
+    }
+
+    #[test]
+    fn inline_wrappers_drop_the_outer_fill_and_keep_the_local_emphasis() {
+        let html =
+            b"<span style='background:white'>A<span style='background:yellow'>B</span>C</span>";
+        let spans = html_display_styles(html, "ABC");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].range, 1..2);
+        assert_eq!(spans[0].style.background, Some(0xffff00));
+        let nested = b"<span style='background:white'><b style='background:yellow'>all</b></span>";
+        let spans = html_display_styles(nested, "all");
+        assert_eq!(spans[0].style.background, None);
+        assert_eq!(spans[0].style.weight, Some(700));
+        let display = b"x<span style='display:block;display:inline;background:yellow'>y</span>";
         assert_eq!(
-            style_at(&html_display_styles(html, "sample"), 0).background,
-            None
-        );
-        let transparent = b"<div style='background:lime'><b style='background:blue;background:rgba(0,0,0,0)'>sample</b></div>";
-        assert_eq!(
-            style_at(&html_display_styles(transparent, "sample"), 0).background,
-            Some(0x00ff00)
+            style_at(&html_display_styles(display, "xy"), 1).background,
+            Some(0xffff00)
         );
     }
 
     #[test]
-    fn page_background_sits_below_rtf_highlights_and_html_character_styles() {
+    fn uniform_visible_fill_is_ignored_across_different_inline_wrappers() {
+        let html = b"<span style='background:white'>A</span>\
+            <span style='background:black'><b style='background:white'>B</b></span>";
+        let spans = html_display_styles(html, "AB");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].range, 1..2);
+        assert_eq!(spans[0].style.background, None);
+        assert_eq!(spans[0].style.weight, Some(700));
+
+        let mixed =
+            b"<span style='background:white'>A</span><span style='background:lime'>B</span>";
+        let spans = html_display_styles(mixed, "AB");
+        assert_eq!(style_at(&spans, 0).background, Some(0xffffff));
+        assert_eq!(style_at(&spans, 1).background, Some(0x00ff00));
+    }
+
+    #[test]
+    fn display_inline_overrides_default_block_fill_until_reverted() {
+        let html = b"A<div style='display:inline;background:yellow'>B</div>C";
+        let spans = html_display_styles(html, "ABC");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].range, 1..2);
+        assert_eq!(spans[0].style.background, Some(0xffff00));
+        let reverted = b"A<div style='display:inline;display:revert;background:yellow'>B</div>C";
+        assert!(html_display_styles(reverted, "ABC").is_empty());
+        let inherited = b"<p>A<span style='display:inherit;background:yellow'>B</span>C</p>";
+        assert!(html_display_styles(inherited, "ABC").is_empty());
+    }
+
+    #[test]
+    fn generated_list_labels_do_not_turn_an_entire_item_into_a_highlight() {
+        let html = b"<ul><li><span style='background:#eee'>A</span></li></ul>\
+            <ol><li><span style='background:#fff'>B</span></li>\
+            <li>C <span style='background:lime'>D</span></li></ol>";
+        let body = "• A\r\n1. B\r\n2. C D";
+        let spans = html_display_styles(html, body);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&body[spans[0].range.clone()], "D");
+        assert_eq!(spans[0].style.background, Some(0x00ff00));
+    }
+
+    #[test]
+    fn only_generated_list_labels_are_excluded_from_fill_coverage() {
+        let body = "A. Smith";
+        let literal_html = b"A. <b style='background:yellow'>Smith</b>";
+        let numbered_html = b"<ol><li><b style='background:yellow'>Smith</b></li></ol>";
+        let literal_rtf = br"{\rtf1\ansi{\colortbl;\red255\green255\blue0;}A. {\cb1\b Smith}}";
+        let numbered_rtf =
+            br"{\rtf1\ansi{\colortbl;\red255\green255\blue0;}{\listtext A.\tab}{\cb1\b Smith}}";
+        for (html, rtf, expected) in [
+            (Some(literal_html.as_slice()), None, Some(0xffff00)),
+            (None, Some(literal_rtf.as_slice()), Some(0xffff00)),
+            (Some(numbered_html.as_slice()), None, None),
+            (None, Some(numbered_rtf.as_slice()), None),
+        ] {
+            let spans = combined_styles(body, html, rtf);
+            assert_eq!(spans.len(), 1);
+            assert_eq!(&body[spans[0].range.clone()], "Smith");
+            assert_eq!(spans[0].style.weight, Some(700));
+            assert_eq!(spans[0].style.background, expected);
+        }
+    }
+
+    #[test]
+    fn inline_fill_is_evaluated_per_line_without_fragmenting_shared_typography() {
+        let html = b"<strong style='background:blue'>A B C</strong> D";
+        let body = "A\r\nB\nC D";
+        let spans = html_display_styles(html, body);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(&body[spans[0].range.clone()], "A\r\nB\n");
+        assert_eq!(spans[0].style.background, None);
+        assert_eq!(spans[0].style.weight, Some(700));
+        assert_eq!(&body[spans[1].range.clone()], "C");
+        assert_eq!(spans[1].style.background, Some(0x0000ff));
+    }
+
+    #[test]
+    fn page_background_does_not_mask_rtf_highlights_or_html_character_styles() {
         let body = "A B C D";
         let rtf = br"{\rtf1\ansi{\colortbl;\red255\green255\blue0;}A {\highlight1 B C D}}";
         for page in [
             "<body bgcolor='white'>",
             "<html style='background:#fff'><body>",
+            "<body style='background:transparent'>",
+            "<div style='background:#fff'>",
         ] {
             let html = format!("{page}A B <span style='background:blue'>C</span> <span style='background:initial'>D</span></body>");
             let spans = combined_styles(body, Some(html.as_bytes()), Some(rtf));
-            assert_eq!(style_at(&spans, 0).background, Some(0xffffff));
+            assert_eq!(style_at(&spans, 0).background, None);
             assert_eq!(style_at(&spans, 2).background, Some(0xffff00));
             assert_eq!(style_at(&spans, 4).background, Some(0x0000ff));
-            assert_eq!(style_at(&spans, 6).background, Some(0xffffff));
+            assert_eq!(style_at(&spans, 6).background, None);
         }
         let mismatch = combined_styles(
             body,
@@ -763,33 +1022,31 @@ mod tests {
     }
 
     #[test]
-    fn shared_background_covers_whitespace_across_typography_changes() {
+    fn explicit_marks_survive_whole_selections_and_typography_changes() {
         let body = "A \u{a0}中\r\nC";
-        for tag in ["body", "div"] {
-            let html = format!("<{tag} style='background:white'>A <b>中</b> C</{tag}>");
-            let spans = html_display_styles(html.as_bytes(), body);
-            for (offset, ch) in body.char_indices() {
-                let style = style_at(&spans, offset);
-                assert_eq!(style.background, Some(0xffffff), "{tag} at {offset}");
-                assert_eq!(style.weight, (ch == '中').then_some(700));
-            }
+        let html = "<mark style='background:white'>A <b>中</b> C</mark>";
+        let spans = html_display_styles(html.as_bytes(), body);
+        for (offset, ch) in body.char_indices() {
+            let style = style_at(&spans, offset);
+            assert_eq!(style.background, Some(0xffffff), "at {offset}");
+            assert_eq!(style.weight, (ch == '中').then_some(700));
         }
-        let separate = b"<b style='background:white'>A</b> <i style='background:white'>B</i>";
+        let separate = b"<mark>A</mark> <mark>B</mark>";
         assert_eq!(
             style_at(&html_display_styles(separate, "A B"), 1).background,
             None
         );
+        let nested = b"<span style='background:white'>A<mark>B</mark>C</span>";
+        let spans = html_display_styles(nested, "ABC");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].range, 1..2);
+        assert_eq!(spans[0].style.background, Some(0xffff00));
     }
 
     #[test]
-    fn legacy_html_color_attributes_accept_unprefixed_values() {
-        let html = b"<body text=' FFFFFF ' bgcolor='112233'>A<font color='abc'>B</font><span style='color:112233'>C</span></body>";
-        let spans = html_display_styles(html, "ABC");
-        for (offset, color) in [0xffffff, 0x0a0b0c, 0xffffff].into_iter().enumerate() {
-            let style = style_at(&spans, offset);
-            assert_eq!(style.color, Some(color));
-            assert_eq!(style.background, Some(0x112233));
-        }
+    fn legacy_page_and_font_colors_are_not_character_highlights() {
+        let html = b"<body text=' FFFFFF ' bgcolor='112233'>A<font color='abc'>B</font><span style='background:#112233'>C</span></body>";
+        assert!(html_display_styles(html, "ABC").is_empty());
     }
 
     #[test]
@@ -810,17 +1067,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_table_row_group_backgrounds_reach_cells_and_allow_overrides() {
+    fn legacy_table_row_group_and_cell_backgrounds_are_ignored() {
         let html = b"<table bgcolor='black'><thead bgcolor='red'><tr><th>A</th></tr></thead>\
             <tbody bgcolor='#112233'><tr><td>B</td><td bgcolor='lime'>C</td></tr></tbody>\
             <tfoot bgcolor='blue'><tr><td>D</td></tr><tr bgcolor='white'><td>E</td></tr></tfoot></table>";
-        let spans = html_display_styles(html, "ABCDE");
-        for (offset, color) in [0xff0000, 0x112233, 0x00ff00, 0x0000ff, 0xffffff]
-            .into_iter()
-            .enumerate()
-        {
-            assert_eq!(style_at(&spans, offset).background, Some(color));
-        }
+        assert!(html_display_styles(html, "ABCDE").is_empty());
     }
 
     #[test]
@@ -857,7 +1108,7 @@ mod tests {
             assert_eq!(spans.len(), 1, "{context:?}");
             assert_eq!(spans[0].range, 0..selected.len());
             assert_eq!(spans[0].style.weight, Some(700));
-            assert_eq!(spans[0].style.background, context.map(|_| 0x112233));
+            assert_eq!(spans[0].style.background, None);
 
             let malformed = source.replace("EndSelection:0", "EndSelection:-");
             let body = "before selected after";
@@ -895,17 +1146,16 @@ mod tests {
             ["中", "文", "gone"]
         );
         assert!(spans.iter().all(|span| span.style.weight == Some(700)));
-        assert_eq!(spans[1].style.color, Some(0x0c2238));
         assert_eq!(spans[1].style.italic, Some(true));
         assert!(spans[2].style.strike);
         assert!(html_styles(source.as_bytes(), "different text").is_none());
     }
 
     #[test]
-    fn rtf_only_records_show_color_and_combined_inline_styles() {
+    fn rtf_only_records_use_theme_ink_and_combined_inline_styles() {
         let rtf = br"{\rtf1\ansi{\colortbl;\red255\green0\blue0;}plain {\b\i\ul\cf1 \u20013? text}{\strike done}}";
         let original = "plain 中 text done";
-        let spans = merge_styles(original.len(), None, [rtf_styles(rtf, original).unwrap()]);
+        let spans = combined_styles(original, None, Some(rtf));
         assert_eq!(&original[spans[0].range.clone()], "中 text");
         assert_eq!(
             spans[0].style,
@@ -913,7 +1163,6 @@ mod tests {
                 weight: Some(700),
                 italic: Some(true),
                 underline: true,
-                color: Some(0xff0000),
                 ..Default::default()
             }
         );
@@ -1186,7 +1435,6 @@ mod tests {
         for span in &spans[..3] {
             assert_eq!(span.style.weight, Some(700));
             assert_eq!(span.style.italic, Some(false));
-            assert_eq!(span.style.color, Some(0x0000ff));
             assert!(span.style.underline);
         }
         assert!(!spans[0].style.monospace);
@@ -1253,11 +1501,9 @@ mod tests {
                 .unwrap_or_default()
         };
         for word in ["before", "after"] {
-            assert_eq!(style_at(word).color, Some(0xff0000));
             assert_eq!(style_at(word).background, Some(0x00ff00));
         }
         assert_eq!(style_at("reset"), InlineStyle::default());
-        assert_eq!(style_at("transparent").color, Some(0xff0000));
         assert_eq!(style_at("transparent").background, None);
         assert_eq!(style_at("inside").background, Some(0x0000ff));
     }
@@ -1335,7 +1581,6 @@ mod tests {
                 italic: Some(false),
                 underline: true,
                 strike: true,
-                color: Some(0x0c2238),
                 background: Some(0x00ff00),
                 ..Default::default()
             }
@@ -1345,42 +1590,83 @@ mod tests {
     }
 
     #[test]
-    fn explicit_page_and_white_backgrounds_survive_with_character_formatting() {
+    fn inline_highlights_preserve_character_formatting_and_code_uses_theme_fill() {
         let html = b"<body style='background:#fafafa'><b style='background-color:rgb(255,255,255)'>Bold</b> <code><i>call()</i></code><pre>  next()</pre><mark>Marked</mark></body>";
         let original = "Bold call()\r\n  next() Marked";
         let spans = html_display_styles(html, original);
         let at = |text: &str| style_at(&spans, original.find(text).unwrap());
         assert_eq!(at("Bold").background, Some(0xffffff));
         assert_eq!(at("Bold").weight, Some(700));
-        assert_eq!(at(" call").background, Some(0xfafafa));
+        assert_eq!(at(" call").background, None);
         assert!(at("call()").monospace);
         assert_eq!(at("call()").italic, Some(true));
-        assert_eq!(at("call()").background, Some(0xfafafa));
+        assert_eq!(at("call()").background, None);
         assert!(at("  next()").monospace);
         assert_eq!(at("  next()"), at("next()"));
-        assert_eq!(at("next()").background, Some(0xfafafa));
+        assert_eq!(at("next()").background, None);
         assert_eq!(at("Marked").background, Some(0xffff00));
     }
 
     #[test]
-    fn html_page_colors_apply_to_descendants_and_allow_inline_overrides() {
-        let html = b"<body text='#eee' bgcolor='#123'><table><tr><td>page</td>\
-            <td bgcolor='white' style='color:black'>cell</td></tr></table></body>";
-        let spans = html_display_styles(html, "page cell");
-        assert_eq!(style_at(&spans, 0).color, Some(0xeeeeee));
-        assert_eq!(style_at(&spans, 0).background, Some(0x112233));
-        assert_eq!(style_at(&spans, 4).background, Some(0x112233));
-        assert_eq!(style_at(&spans, 5).color, Some(0x000000));
-        assert_eq!(style_at(&spans, 5).background, Some(0xffffff));
+    fn html_tabs_only_separate_fills_at_cell_boundaries() {
+        let body = "key\tvalue\r\nkey\tvalue\tother";
+        let html = b"<pre>key&#9;<span style='background:yellow'>value</span></pre>\
+            <table><tr><th>key&#9;<span style='background:lime'>value</span></th>\
+            <td><span style='background:red'>other</span></td></tr></table>";
+        let spans = html_display_styles(html, body);
+        let first = style_at(&spans, 4);
+        assert_eq!(first.background, Some(0xffff00));
+        assert!(first.monospace);
+        assert_eq!(
+            style_at(&spans, body.rfind("value").unwrap()).background,
+            Some(0x00ff00)
+        );
+        assert_eq!(
+            style_at(&spans, body.find("other").unwrap()).background,
+            None
+        );
+
+        let cells = b"<div style='display:table-cell'><ol><li>key</li></ol></div>\
+            <div style='display:table-cell'><span style='background:red'>value</span></div>";
+        assert!(html_display_styles(cells, "1.\tkey\tvalue").is_empty());
     }
 
     #[test]
-    fn colored_html_content_blocks_keep_their_backgrounds() {
+    fn rtf_tabs_only_separate_fills_at_cell_boundaries() {
+        let body = "key\tvalue";
+        let ordinary = br"{\rtf1\ansi{\colortbl;\red255\green255\blue0;}key\tab {\cb1 value}}";
+        let table =
+            br"{\rtf1\ansi{\colortbl;\red255\green255\blue0;}key\cell {\cb1 value}\cell\row}";
+        let spans = combined_styles(body, None, Some(ordinary));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].range, 4..9);
+        assert_eq!(spans[0].style.background, Some(0xffff00));
+        assert!(combined_styles(body, None, Some(table)).is_empty());
+    }
+
+    #[test]
+    fn table_cells_separate_fills_even_without_a_tab_in_plain_text() {
+        let html = b"<table><tr><td>A</td><td><b style='background:red'>B</b></td></tr></table>";
+        let rtf = br"{\rtf1\ansi{\colortbl;\red255\green0\blue0;}A\cell {\cb1\b B}\cell\row}";
+        for (html, rtf) in [(Some(html.as_slice()), None), (None, Some(rtf.as_slice()))] {
+            for body in ["A\tB", "A B", "AB", "A\u{a0}B"] {
+                let spans = combined_styles(body, html, rtf);
+                assert_eq!(spans.len(), 1);
+                assert_eq!(&body[spans[0].range.clone()], "B");
+                assert_eq!(spans[0].style.weight, Some(700));
+                assert_eq!(spans[0].style.background, None, "{body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn table_shading_and_block_fills_are_ignored_but_local_highlights_survive() {
         let html = b"<html style='background:blue'><body style='background:gray'>\
             <p style='background:red'>one</p><div style='background-color:#abc'><em>two</em></div>\
-            <table><tr><td style='background-color:lime'>three</td><td>four</td></tr></table>\
+            <table><tr><td style='background-color:lime'>th<mark>ree</mark></td>\
+            <td><span style='background:red'>four</span></td><td>f<span style='background:blue'>ive</span></td></tr></table>\
             </body></html>";
-        let body = "one two three four";
+        let body = "one two three\tfour\tfive";
         let spans = html_display_styles(html, body);
         assert_eq!(
             spans
@@ -1388,18 +1674,30 @@ mod tests {
                 .map(|span| (&body[span.range.clone()], span.style.background))
                 .collect::<Vec<_>>(),
             [
-                ("one", Some(0xff0000)),
-                (" ", Some(0x808080)),
-                ("two", Some(0xaabbcc)),
-                (" ", Some(0x808080)),
-                ("three", Some(0x00ff00)),
-                (" four", Some(0x808080))
+                ("two", None),
+                ("ree", Some(0xffff00)),
+                ("ive", Some(0x0000ff))
             ]
         );
         assert_eq!(
             style_at(&spans, body.find("two").unwrap()).italic,
             Some(true)
         );
+    }
+
+    #[test]
+    fn rtf_explicit_highlights_survive_whole_lines_and_nested_resets() {
+        let rtf = br"{\rtf1\ansi{\colortbl;\red255\green255\blue0;}\highlight1 A\par {\cb1 B}\par C\par {\plain\chcbpat1 D}\par E\par \highlight0 F}";
+        let body = "A\r\nB\r\nC\r\nD\r\nE\r\nF";
+        let spans = combined_styles(body, None, Some(rtf));
+        for (index, ch) in body.match_indices(['A', 'B', 'C', 'D', 'E', 'F']) {
+            let expected = matches!(ch, "A" | "C" | "E").then_some(0xffff00);
+            assert_eq!(style_at(&spans, index).background, expected, "{ch}");
+        }
+        let rtf = br"{\rtf1\ansi{\colortbl;\red255\green255\blue0;}before {\cb1 local} after}";
+        let spans = combined_styles("before local after", None, Some(rtf));
+        assert_eq!(spans[0].range, 7..12);
+        assert_eq!(spans[0].style.background, Some(0xffff00));
     }
 
     #[test]
@@ -1477,7 +1775,7 @@ mod tests {
     }
 }
 
-fn rtf_styles(bytes: &[u8], original: &str) -> Option<Vec<RichSpan>> {
+fn rtf_styles(bytes: &[u8], original: &str) -> Option<AlignedStyles> {
     align_rtf(bytes, TextAlignment::strict(original), Vec::new()).or_else(|| {
         let (with_markers, markers) = expose_rtf_list_markers(bytes)?;
         align_rtf(
@@ -1488,11 +1786,47 @@ fn rtf_styles(bytes: &[u8], original: &str) -> Option<Vec<RichSpan>> {
     })
 }
 
+// The RTF parser exposes \highlight, \cb and \chcbpat as one background
+// property. Track only its source, leaving run offsets and colors to the parser.
+fn rtf_backgrounds(bytes: &[u8]) -> impl FnMut(usize, u32) -> Background + '_ {
+    use rclip_rtf::{Token, Tokenizer};
+    let mut tokens = Tokenizer::new(bytes);
+    let mut groups = Vec::new();
+    let mut highlighted = false;
+    move |offset, rgb| {
+        while tokens.pos() < offset {
+            match tokens.next() {
+                Some(Ok(Token::GroupStart)) => groups.push(highlighted),
+                Some(Ok(Token::GroupEnd)) => highlighted = groups.pop().unwrap_or(false),
+                Some(Ok(Token::ControlWord {
+                    name: "highlight",
+                    param,
+                })) => {
+                    highlighted = param.is_some_and(|index| index > 0);
+                }
+                Some(Ok(Token::ControlWord {
+                    name: "cb" | "chcbpat" | "plain",
+                    ..
+                })) => {
+                    highlighted = false;
+                }
+                Some(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        if highlighted {
+            Background::Highlight(rgb)
+        } else {
+            Background::inline(rgb)
+        }
+    }
+}
+
 fn align_rtf(
     bytes: &[u8],
     mut aligned: TextAlignment<'_>,
     markers: Vec<std::ops::Range<usize>>,
-) -> Option<Vec<RichSpan>> {
+) -> Option<AlignedStyles> {
     use encoding_rs::DecoderResult;
     use rclip_rtf::{colors, fonts, header, FontFamily, Parser, RunText};
     let header = header(bytes).ok()?;
@@ -1509,6 +1843,7 @@ fn align_rtf(
         let c = palette.get(usize::from(index?)).copied().flatten()?;
         Some(packed_rgb(c.red, c.green, c.blue))
     };
+    let mut background = rtf_backgrounds(bytes);
     let mut parser = Parser::new(bytes).ok()?;
     let mut runs = std::iter::from_fn(|| {
         Some(parser.next()?.map(|run| {
@@ -1572,8 +1907,8 @@ fn align_rtf(
             monospace: font
                 .is_some_and(|font| monospace_fonts.contains(&font))
                 .then_some(true),
-            color: color(props.foreground).map_or(InlineColor::Unspecified, InlineColor::Rgb),
-            background: color(props.background).map_or(InlineColor::Unspecified, InlineColor::Rgb),
+            background: color(props.background)
+                .map_or(Background::Unspecified, |rgb| background(run.offset, rgb)),
         };
 
         if let Some((byte, end)) = rtf_run_byte(bytes, &run, false) {
@@ -1630,7 +1965,23 @@ fn align_rtf(
         }
         match run.text {
             RunText::Text(text) => aligned.push(text.chars(), style)?,
-            RunText::Char(ch) => aligned.push(std::iter::once(ch), style)?,
+            RunText::Char(ch) => {
+                // The parser emits a tab for both \tab and table cell boundaries.
+                if ch == '\t'
+                    && matches!(
+                        rclip_rtf::Tokenizer::new(bytes.get(run.offset..)?)
+                            .next()?
+                            .ok()?,
+                        rclip_rtf::Token::ControlWord {
+                            name: "cell" | "nestcell",
+                            ..
+                        }
+                    )
+                {
+                    aligned.cell_boundary();
+                }
+                aligned.push(std::iter::once(ch), style)?;
+            }
             RunText::LineBreak | RunText::ParagraphBreak => {}
         }
     }
@@ -2020,6 +2371,7 @@ enum TextAlignment<'a> {
 enum AlignmentPart {
     Text(std::ops::Range<usize>, RichStyle),
     Marker { marker: ListMarker, empty: bool },
+    CellBoundary,
 }
 
 impl<'a> TextAlignment<'a> {
@@ -2038,6 +2390,13 @@ impl<'a> TextAlignment<'a> {
 
     fn allows_list_markers(&self) -> bool {
         matches!(self, Self::WithListMarkers { .. })
+    }
+
+    fn cell_boundary(&mut self) {
+        match self {
+            Self::Strict(aligned) => aligned.cell_boundary(),
+            Self::WithListMarkers { parts, .. } => parts.push(AlignmentPart::CellBoundary),
+        }
     }
 
     fn push(&mut self, chars: impl Iterator<Item = char>, style: RichStyle) -> Option<()> {
@@ -2093,7 +2452,7 @@ impl<'a> TextAlignment<'a> {
         }
     }
 
-    fn finish(self) -> Option<Vec<RichSpan>> {
+    fn finish(self) -> Option<AlignedStyles> {
         match self {
             Self::Strict(aligned) => aligned.finish(),
             Self::WithListMarkers {
@@ -2112,7 +2471,7 @@ fn align_with_list_markers(
     text: &str,
     parts: &[AlignmentPart],
     allow_empty_marker_lines: bool,
-) -> Option<Vec<RichSpan>> {
+) -> Option<AlignedStyles> {
     // Match from the end so literal content at the beginning of an item is
     // matched before checking for an extra label immediately before it.
     let mut original_rev = original.chars();
@@ -2120,6 +2479,7 @@ fn align_with_list_markers(
     let mut cached_label = None;
     for (index, part) in parts.iter().enumerate().rev() {
         match part {
+            AlignmentPart::CellBoundary => {}
             AlignmentPart::Text(range, _) => {
                 for ch in text[range.clone()]
                     .chars()
@@ -2168,6 +2528,7 @@ fn align_with_list_markers(
     let mut aligned = Alignment::new(original);
     for (index, part) in parts.iter().enumerate() {
         match part {
+            AlignmentPart::CellBoundary => aligned.cell_boundary(),
             AlignmentPart::Text(range, style) => {
                 aligned.push(text[range.clone()].chars(), *style)?
             }
@@ -2176,6 +2537,8 @@ fn align_with_list_markers(
                 while aligned.original.offset() < end {
                     aligned.original.next()?;
                 }
+                // Only labels actually skipped during alignment are outside the item text.
+                aligned.fill_boundaries.push(end);
                 aligned.previous = RichStyle::default();
                 aligned.whitespace_background = None;
             }
@@ -2188,9 +2551,10 @@ fn align_with_list_markers(
 struct Alignment<'a> {
     original: std::str::CharIndices<'a>,
     spans: Vec<RichSpan>,
+    fill_boundaries: Vec<usize>,
     previous: RichStyle,
     // The rich source can split a run of whitespace across several text nodes.
-    whitespace_background: Option<InlineColor>,
+    whitespace_background: Option<Background>,
 }
 
 impl<'a> Alignment<'a> {
@@ -2198,9 +2562,26 @@ impl<'a> Alignment<'a> {
         Self {
             original: original.char_indices(),
             spans: Vec::new(),
+            fill_boundaries: Vec::new(),
             previous: RichStyle::default(),
             whitespace_background: None,
         }
+    }
+
+    fn cell_boundary(&mut self) {
+        // Empty cells can share one whitespace gap in the original.
+        let start = self.original.offset();
+        if self.fill_boundaries.last().is_some_and(|&end| end >= start) {
+            return;
+        }
+        // Keep a separator with the preceding cell, even if it isn't a tab.
+        let end = self
+            .original
+            .clone()
+            .take_while(|(_, ch)| ch.is_whitespace() && !matches!(ch, '\r' | '\n'))
+            .last()
+            .map_or(start, |(at, ch)| at + ch.len_utf8());
+        self.fill_boundaries.push(end);
     }
 
     // HTML and RTF can encode the same whitespace differently. Map the visible
@@ -2212,7 +2593,7 @@ impl<'a> Alignment<'a> {
         for ch in chars {
             if ch.is_whitespace() {
                 self.whitespace_background = Some(match self.whitespace_background {
-                    Some(previous) if previous != style.background => InlineColor::Unspecified,
+                    Some(previous) if previous != style.background => Background::Unspecified,
                     _ => style.background,
                 });
                 continue;
@@ -2236,37 +2617,26 @@ impl<'a> Alignment<'a> {
                     if self.previous.background == style.background {
                         style.background
                     } else {
-                        InlineColor::Unspecified
+                        Background::Unspecified
                     }
                 });
-                self.add_span(gap_start..start, gap);
+                push_span(&mut self.spans, gap_start..start, gap);
             }
-            self.add_span(start..self.original.offset(), style);
+            push_span(&mut self.spans, start..self.original.offset(), style);
             indented = false;
             self.previous = style;
         }
         Some(())
     }
 
-    fn add_span(&mut self, range: std::ops::Range<usize>, style: RichStyle) {
-        if style == RichStyle::default() || range.is_empty() {
-            return;
-        }
-        match self.spans.last_mut() {
-            Some(span) if span.range.end == range.start && span.style == style => {
-                span.range.end = range.end;
-            }
-            _ => self.spans.push(RichSpan { range, style }),
-        }
-    }
-
-    fn finish(mut self) -> Option<Vec<RichSpan>> {
+    fn finish(mut self) -> Option<AlignedStyles> {
         let start = self.original.offset();
         if self.original.any(|(_, ch)| !ch.is_whitespace()) {
             return None;
         }
         if let Some(background) = self.whitespace_background {
-            self.add_span(
+            push_span(
+                &mut self.spans,
                 start..self.original.offset(),
                 RichStyle {
                     background,
@@ -2274,6 +2644,9 @@ impl<'a> Alignment<'a> {
                 },
             );
         }
-        Some(self.spans)
+        Some(AlignedStyles {
+            spans: self.spans,
+            fill_boundaries: self.fill_boundaries,
+        })
     }
 }

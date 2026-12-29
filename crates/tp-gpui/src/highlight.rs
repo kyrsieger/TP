@@ -523,7 +523,7 @@ pub fn styled_runs(
 pub struct TextSurface {
     link: gpui::Rgba,
     background: gpui::Rgba,
-    preserve_source_colors: bool,
+    show_highlights: bool,
     inherited_ink: gpui::Rgba,
     primary_ink: gpui::Rgba,
 }
@@ -533,7 +533,7 @@ impl TextSurface {
         Self {
             link: palette.link,
             background: if selected { palette.soft } else { palette.bg },
-            preserve_source_colors: false,
+            show_highlights: false,
             inherited_ink,
             primary_ink: if selected {
                 palette.selected
@@ -547,7 +547,7 @@ impl TextSurface {
         Self {
             link: palette.link,
             background: palette.control,
-            preserve_source_colors: true,
+            show_highlights: true,
             inherited_ink: palette.text,
             primary_ink: palette.text,
         }
@@ -604,19 +604,18 @@ pub fn merge_styles(
 }
 
 fn inline_style(style: InlineStyle, surface: TextSurface) -> HighlightStyle {
-    let source_color = |color: Option<u32>| {
-        color
-            .filter(|_| surface.preserve_source_colors)
-            .map(gpui::rgb)
-    };
-    let background = source_color(style.background).or_else(|| {
-        style.monospace.then(|| {
-            surface.background.blend(gpui::Rgba {
-                a: 0.14,
-                ..surface.primary_ink
+    let background = style
+        .background
+        .filter(|_| surface.show_highlights)
+        .map(gpui::rgb)
+        .or_else(|| {
+            style.monospace.then(|| {
+                surface.background.blend(gpui::Rgba {
+                    a: 0.14,
+                    ..surface.primary_ink
+                })
             })
-        })
-    });
+        });
     let foreground = style
         .link
         .map(|_| {
@@ -624,7 +623,6 @@ fn inline_style(style: InlineStyle, surface: TextSurface) -> HighlightStyle {
                 .and_then(|bg| contrast_fallback(surface.link, surface.primary_ink, bg))
                 .unwrap_or(surface.link)
         })
-        .or_else(|| source_color(style.color))
         .or_else(|| {
             background
                 .and_then(|bg| contrast_fallback(surface.inherited_ink, surface.primary_ink, bg))
@@ -1144,13 +1142,13 @@ mod rich_style_tests {
         let body = "~~~rust\r\r  first();\r  second();\r~~~";
         let monospace = InlineStyle {
             monospace: true,
-            color: Some(0x335577),
+            italic: Some(true),
             ..Default::default()
         };
         let mut rich = vec![StyledSpan {
             range: 0..body.find("first();").unwrap(),
             style: InlineStyle {
-                color: monospace.color,
+                italic: monospace.italic,
                 ..Default::default()
             },
         }];
@@ -1217,7 +1215,6 @@ mod rich_style_tests {
     #[test]
     fn row_uses_theme_colors_and_preserves_source_typography() {
         let source = InlineStyle {
-            color: Some(0xffffff),
             background: Some(0x123456),
             weight: Some(700),
             italic: Some(true),
@@ -1298,42 +1295,38 @@ mod rich_style_tests {
     }
 
     #[test]
-    fn preview_preserves_authored_colors_even_at_low_contrast() {
+    fn preview_uses_theme_ink_and_search_overrides_local_highlights() {
         for theme in ["indigo", "graphite"] {
-            let surface = TextSurface::preview(Palette::for_id(theme));
-            let color = Some(0xeeeeee);
-            for background in [None, Some(0xffffff)] {
-                let style = inline_style(
-                    InlineStyle {
-                        color,
-                        background,
-                        ..Default::default()
-                    },
-                    surface,
-                );
-                assert_eq!(style.color, color.map(|rgb| gpui::rgb(rgb).into()));
-                assert_eq!(
-                    style.background_color,
-                    background.map(|rgb| gpui::rgb(rgb).into())
-                );
-            }
-            let code = StyledSpan {
+            let palette = Palette::for_id(theme);
+            let surface = TextSurface::preview(palette);
+            let rich = [StyledSpan {
                 range: 0..4,
                 style: InlineStyle {
-                    color: Some(0xeeeeee),
-                    background: Some(0xffffff),
-                    monospace: true,
+                    weight: Some(700),
+                    background: Some(0xffff00),
                     ..Default::default()
                 },
-            };
-            let spans = merge_styles(0..4, &[code], &[], surface);
-            assert_eq!(spans[0].1.highlight.color, Some(gpui::rgb(0xeeeeee).into()));
-            assert_eq!(spans[0].1.code_background, Some(gpui::rgb(0xffffff).into()));
+            }];
+            let search = highlight_style(palette);
+            let spans = merge_styles(0..4, &rich, &[(1..3, search)], surface);
+            assert_eq!(
+                spans[0].1.highlight.background_color,
+                Some(gpui::rgb(0xffff00).into())
+            );
+            assert_eq!(
+                spans[1].1.highlight.background_color,
+                search.background_color
+            );
+            assert_eq!(spans[1].1.highlight.color, search.color);
+            assert_eq!(spans[2].1.highlight, spans[0].1.highlight);
+            assert!(spans
+                .iter()
+                .all(|s| s.1.highlight.font_weight == Some(gpui::FontWeight::BOLD)));
         }
     }
 
     #[test]
-    fn preview_background_without_authored_ink_uses_readable_theme_or_fallback() {
+    fn preview_highlights_use_readable_theme_ink_or_fallback() {
         for (theme, background, expected) in [
             ("graphite", 0xffffff, Some(0)),
             ("graphite", 0xffff00, Some(0)),

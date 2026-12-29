@@ -74,6 +74,28 @@ fn type_filter_retention_defaults_on_for_older_settings_and_round_trips() {
 }
 
 #[test]
+fn plain_text_paste_defaults_off_for_old_settings_and_round_trips() {
+    let mut config = Settings::default();
+    assert!(!config.paste_as_plain_text);
+    config.remove_trailing_newlines = false;
+    let mut legacy = serde_json::to_value(&config).unwrap();
+    legacy.as_object_mut().unwrap().remove("pasteAsPlainText");
+    let restored: Settings = serde_json::from_value(legacy).unwrap();
+    assert!(!restored.paste_as_plain_text);
+    assert!(!restored.remove_trailing_newlines);
+
+    for enabled in [true, false] {
+        config.paste_as_plain_text = enabled;
+        let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value["pasteAsPlainText"], enabled);
+        let restored: Settings = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.paste_as_plain_text, enabled);
+        assert!(!restored.remove_trailing_newlines);
+        assert!(restored.validate().is_ok());
+    }
+}
+
+#[test]
 fn old_background_residency_is_ignored_without_resetting_preferences() {
     let config = Settings {
         max_ordinary: 100,

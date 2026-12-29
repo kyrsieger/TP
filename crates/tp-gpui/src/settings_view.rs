@@ -42,6 +42,7 @@ enum Patch {
     Retention(u16),
     Sensitive(u32),
     Trim(bool),
+    PasteAsPlainText(bool),
     RetainSearch(bool),
     RetainFilter(bool),
     Rename(String),
@@ -54,6 +55,7 @@ impl Patch {
             Self::TaskbarIcon(_) => true,
             Self::RememberPosition(_, _)
             | Self::Trim(_)
+            | Self::PasteAsPlainText(_)
             | Self::RetainSearch(_)
             | Self::RetainFilter(_) => true,
             _ => false,
@@ -83,6 +85,7 @@ impl Patch {
             Self::Retention(v) => value.retention_days = *v,
             Self::Sensitive(v) => value.sensitive_seconds = *v,
             Self::Trim(v) => value.remove_trailing_newlines = *v,
+            Self::PasteAsPlainText(v) => value.paste_as_plain_text = *v,
             Self::RetainSearch(v) => value.retain_search_input = *v,
             Self::RetainFilter(v) => value.retain_type_filter = *v,
             Self::Rename(v) => value.rename_shortcut = v.clone(),
@@ -1724,6 +1727,11 @@ impl SettingsView {
                 window, choose("移除末尾空白", "Remove trailing whitespace"),
                 Some(choose("复制后自动移除文本末尾的换行和空格，直接粘贴也生效。关闭后新复制的内容会保留原文。", "Remove trailing line breaks and spaces after copying, including direct paste. When off, newly copied text keeps its original whitespace.")), true,
                 self.button("trim".into(), String::new(), self.value.remove_trailing_newlines, cx, Patch::Trim(!self.value.remove_trailing_newlines)),
+            ))
+            .child(self.card_row(
+                window, choose("默认粘贴为纯文本", "Paste as plain text by default"),
+                Some(choose("仅影响从 TP 应用的文字、链接和颜色记录。历史记录仍保留原有格式。", "Only affects text, links, and colors pasted from TP. TP keeps the original formatting in history.")), true,
+                self.button("paste-as-plain-text".into(), String::new(), self.value.paste_as_plain_text, cx, Patch::PasteAsPlainText(!self.value.paste_as_plain_text)),
             ));
         content = content.child(
             behavior

@@ -264,13 +264,14 @@ fn database_failure_does_not_apply_system_change() {
 }
 
 #[test]
-fn geometry_save_merges_into_latest_preferences_without_reverting_the_clipboard_switch() {
+fn geometry_save_merges_into_latest_preferences_without_reverting_clipboard_switches() {
     let store = test_store();
     let dir = store.dir.clone();
     {
         let conn = store.db.lock().unwrap();
         let mut config = settings(&conn).unwrap();
         config.remove_trailing_newlines = true;
+        config.paste_as_plain_text = true;
         config.theme = "forest-mist".into();
         conn.execute(
             "UPDATE settings SET value=?1 WHERE key='main'",
@@ -289,6 +290,7 @@ fn geometry_save_merges_into_latest_preferences_without_reverting_the_clipboard_
         .unwrap();
         let saved = settings(&conn).unwrap();
         assert!(saved.remove_trailing_newlines);
+        assert!(saved.paste_as_plain_text);
         assert_eq!(saved.theme, "forest-mist");
         assert_eq!(saved.panel_width, 480.0);
         assert!(persist_panel_geometry(
@@ -305,11 +307,9 @@ fn geometry_save_merges_into_latest_preferences_without_reverting_the_clipboard_
     }
     drop(store);
     let store = initialize(dir.clone()).unwrap();
-    assert!(
-        settings(&store.db.lock().unwrap())
-            .unwrap()
-            .remove_trailing_newlines
-    );
+    let saved = settings(&store.db.lock().unwrap()).unwrap();
+    assert!(saved.remove_trailing_newlines);
+    assert!(saved.paste_as_plain_text);
     drop(store);
     fs::remove_dir_all(dir).unwrap();
 }

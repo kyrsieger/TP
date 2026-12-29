@@ -13,17 +13,18 @@ fn native_history_paste_restores_original_rich_text_and_applies_whitespace_setti
     let ctx = ClipboardContext::new().unwrap();
     let store = Arc::new(test_store());
     let change: crate::Changed = Arc::new(|| {});
-    let set_remove_whitespace = |store: &Store, enabled| {
+    let set_options = |store: &Store, trim, plain| {
         let conn = store.db.lock().unwrap();
         let mut config = settings(&conn).unwrap();
-        config.remove_trailing_newlines = enabled;
+        config.remove_trailing_newlines = trim;
+        config.paste_as_plain_text = plain;
         conn.execute(
             "UPDATE settings SET value=?1 WHERE key='main'",
             [serde_json::to_string(&config).unwrap()],
         )
         .unwrap();
     };
-    set_remove_whitespace(&store, false);
+    set_options(&store, false, false);
 
     let original = "  Bold, italic, underlined link \r\n";
     let html = "<b style=\"color:red\">  Bold</b>, <i>italic</i>, <a href=\"https://example.com\"><u>underlined link</u></a>&nbsp;<br>";
@@ -50,7 +51,14 @@ fn native_history_paste_restores_original_rich_text_and_applies_whitespace_setti
     assert_eq!(formats.html, original_formats.html);
     assert_eq!(formats.rtf, original_formats.rtf);
 
-    set_remove_whitespace(&store, true);
+    set_options(&store, false, true);
+    clipboard::write_record(&store, id.clone()).unwrap();
+    let (pasted_text, formats, _) = platform::read_clipboard_text().unwrap();
+    assert_eq!(pasted_text, original);
+    assert!(formats.is_empty());
+    clipboard::ingest(&store, &change, &ctx).unwrap();
+
+    set_options(&store, true, false);
     clipboard::write_record(&store, id).unwrap();
     assert_eq!(ctx.get_text().unwrap(), original.trim_end());
     let pasted_html = ctx.get_html().unwrap();

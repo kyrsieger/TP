@@ -13,7 +13,7 @@ pub struct InlineStyle {
     pub underline: bool,
     pub strike: bool,
     pub monospace: bool,
-    pub color: Option<u32>,
+    /// A local highlight for hover previews. Ordinary ink and fill come from the theme.
     pub background: Option<u32>,
 }
 

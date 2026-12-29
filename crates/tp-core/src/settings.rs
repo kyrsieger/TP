@@ -35,6 +35,8 @@ pub struct Settings {
     pub show_taskbar_icon: bool,
     #[serde(default = "default_remove_trailing_newlines")]
     pub remove_trailing_newlines: bool,
+    #[serde(default)]
+    pub paste_as_plain_text: bool,
 }
 
 pub const THEMES: [&str; 11] = [
@@ -162,6 +164,7 @@ impl Default for Settings {
             retain_type_filter: true,
             show_taskbar_icon: true,
             remove_trailing_newlines: true,
+            paste_as_plain_text: false,
         }
     }
 }

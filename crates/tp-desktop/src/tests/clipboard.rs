@@ -221,6 +221,83 @@ fn writeback_suppresses_actual_text_for_all_text_kinds() {
 }
 
 #[test]
+fn plain_text_paste_preserves_saved_formats_and_respects_whitespace_setting() {
+    use std::sync::Arc;
+    let store = Arc::new(crate::test_support::test_store());
+    let changed: crate::Changed = Arc::new(|| {});
+    let set_options = |plain, trim| {
+        tp_core::preferences::save_patch(
+            &store,
+            None,
+            |config| {
+                config.paste_as_plain_text = plain;
+                config.remove_trailing_newlines = trim;
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    };
+    for (kind, text, markup) in [
+        ("text", "  first  second", "<b>  first  second</b>"),
+        (
+            "link",
+            "Title",
+            r#"<a href="https://example.org/">Title</a>"#,
+        ),
+        ("color", "#abc", "<b>#abc</b>"),
+    ] {
+        // Capturing while plain-text paste is enabled must still save both formats.
+        set_options(true, false);
+        let body = format!("{text} \r\n");
+        let html = format!("{markup}<br>");
+        let rtf = format!(r"{{\rtf1{{\b {text}}}\par}}");
+        let trimmed_rtf = format!(r"{{\rtf1{{\b {text}}}}}");
+        let rich = RichText {
+            html: Some(html.as_bytes().to_vec()),
+            rtf: Some(rtf.as_bytes().to_vec()),
+        };
+        ingest_capture(
+            &store,
+            &changed,
+            Captured::Text(body.clone(), rich),
+            None,
+            false,
+            |_, _| panic!("plain-text paste must not rewrite a new copy"),
+        )
+        .unwrap();
+        let record = store
+            .snapshot()
+            .unwrap()
+            .records
+            .into_iter()
+            .find(|r| r.kind == kind)
+            .unwrap();
+        for (plain, trim) in [(true, false), (true, true), (false, true), (false, false)] {
+            set_options(plain, trim);
+            let expected = if trim { text } else { &body };
+            write_record_with(&store, record.id.clone(), |written, formats| {
+                assert_eq!(written, expected);
+                if plain {
+                    assert!(formats.is_empty());
+                } else {
+                    let expected_html = if trim { markup } else { &html };
+                    let expected_rtf = if trim { &trimmed_rtf } else { &rtf };
+                    assert_eq!(formats.html.as_deref(), Some(expected_html.as_bytes()));
+                    assert_eq!(formats.rtf.as_deref(), Some(expected_rtf.as_bytes()));
+                }
+                Ok(Some(42))
+            })
+            .unwrap();
+            let digest = hash(text_kind(expected), expected.as_bytes());
+            assert!(is_suppressed_copy(&store, &digest, Some(42)).unwrap());
+        }
+    }
+    let dir = store.dir.clone();
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn automatic_cleanup_inspects_rich_formats_even_when_plain_text_is_clean() {
     use super::super::test_support::test_store;
     let store = test_store();

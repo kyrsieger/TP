@@ -131,37 +131,41 @@ fn normalize_copied_text(
 }
 
 pub fn write_record(store: &Store, id: String) -> Result<()> {
+    write_record_with(store, id, platform::write_clipboard_text)
+}
+
+fn write_record_with(
+    store: &Store,
+    id: String,
+    write_text: impl FnOnce(&str, &RichText) -> std::io::Result<Option<u64>>,
+) -> Result<()> {
     let _data = store.read_data()?;
     let (kind, body, files, mode, mut rich, remove_trailing_newlines) = {
         let conn = store.db.lock().map_err(err)?;
-        let (kind, body, files, mode, rich) = conn
-            .query_row(
-                "SELECT kind,body,files,storage_mode,clipboard_html,clipboard_rtf FROM records WHERE id=?1",
-                [&id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        RichText {
-                            html: r.get(4)?,
-                            rtf: r.get(5)?,
-                        },
-                    ))
-                },
-            )
-            .map_err(err)?;
-        (
-            kind,
-            body,
-            files,
-            mode,
-            rich,
-            settings(&conn)?.remove_trailing_newlines,
+        let config = settings(&conn)?;
+        // Skip loading potentially large HTML/RTF blobs for plain-text pastes.
+        conn.query_row(
+            "SELECT kind,body,files,storage_mode,
+                    CASE WHEN ?2 THEN clipboard_html END,
+                    CASE WHEN ?2 THEN clipboard_rtf END
+             FROM records WHERE id=?1",
+            params![id, !config.paste_as_plain_text],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    RichText {
+                        html: r.get(4)?,
+                        rtf: r.get(5)?,
+                    },
+                    config.remove_trailing_newlines,
+                ))
+            },
         )
+        .map_err(err)?
     };
-    let ctx = ClipboardContext::new().map_err(err)?;
     let files: Vec<FileItem> = serde_json::from_str(&files).map_err(err)?;
     match kind.as_str() {
         "text" | "link" | "color" => {
@@ -170,7 +174,7 @@ pub fn write_record(store: &Store, id: String) -> Result<()> {
                 rich.trim_trailing_whitespace();
             }
             let mut suppressed = store.suppressed_digest.lock().map_err(err)?;
-            let revision = platform::write_clipboard_text(text, &rich).map_err(err)?;
+            let revision = write_text(text, &rich).map_err(err)?;
             *suppressed = Some((digest, revision));
         }
         "image" if files.is_empty() => {
@@ -200,6 +204,7 @@ pub fn write_record(store: &Store, id: String) -> Result<()> {
             if paths.iter().any(|path| !Path::new(path).exists()) {
                 return Err(tp_core::i18n::tr("文件已不存在，无法放回剪贴板").into());
             }
+            let ctx = ClipboardContext::new().map_err(err)?;
             *store.suppressed_digest.lock().map_err(err)? =
                 Some((file_digest(&paths, &kind)?, None));
             ctx.set_files(paths).map_err(err)?;

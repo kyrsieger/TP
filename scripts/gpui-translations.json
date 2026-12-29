@@ -9,6 +9,8 @@
   "收起固定位置设置": "Collapse fixed position settings",
   "搜索字体样式": "Search font styles",
   "TP 预览": "TP Preview",
+  "默认粘贴为纯文本": "Paste as plain text by default",
+  "仅影响从 TP 应用的文字、链接和颜色记录。历史记录仍保留原有格式。": "Only affects text, links, and colors pasted from TP. TP keeps the original formatting in history.",
   "设置未保存": "Settings were not saved",
   "无法保存重命名快捷键：": "Could not save rename shortcut: ",
   "无法清除快捷键：": "Could not clear shortcut: ",
